@@ -10,7 +10,7 @@
   <img src="frontend/logo/logrisk-app-icon-orange-v2.png" width="112" alt="LOGRISK 应用图标" />
 </p>
 
-当前版本：`1.49.0`。完整变更记录见 [`releas.md`](releas.md)。
+当前版本：`1.49.1`。完整变更记录见 [`releas.md`](releas.md)。
 
 ### 当前功能与启动方式
 

@@ -1,4 +1,7 @@
 import json
+from functools import partial
+from io import BytesIO
+from urllib.error import HTTPError
 
 import pytest
 
@@ -9,6 +12,9 @@ from logrisk.ai_harness.trace_logger import AITraceLogger
 from logrisk.database import SQLiteDatabase
 from logrisk.feature_jobs import FeatureJobError, FeatureJobFileStore, FeatureJobManager, validate_result_document
 from logrisk.feature_extractor_ollama import extract_features_for_entity
+from logrisk.ai_harness.providers.ollama import OllamaModelClient
+from logrisk.ai_harness.providers.openai_compatible import OpenAICompatibleModelClient
+from logrisk.operational_ledgers import OperationalLedgerRepository
 from logrisk.processing_metrics import ProcessingMetricsStore
 from logrisk.sqlite_stores import SQLiteApprovalGroupStore, SQLiteApprovedRuleStore, SQLiteFeatureJobStore
 
@@ -262,6 +268,103 @@ def test_job_retries_transient_extractor_failure_before_marking_failed():
     assert snapshot["retry_count"] == 1
     assert snapshot["entities"][0]["status"] == "completed"
     assert [event["type"] for event in events if event["type"] == "entity_retrying"] == ["entity_retrying"]
+
+
+@pytest.mark.parametrize("value", [-1, 11, 50, 0.9, 3.5, True, None, "1.5", "0_2", {}, []])
+def test_job_rejects_invalid_retry_count_without_creating_work(value):
+    manager = FeatureJobManager(auto_start=False)
+    with pytest.raises(FeatureJobError) as problem:
+        manager.create_job({"risk_entities": []}, model="test", retry_count=value)
+    assert problem.value.code == "invalid_retry_count"
+    assert manager.list_jobs() == []
+
+
+@pytest.mark.parametrize(("value", "expected"), [(0, 0), (1, 1), (3, 3), (4, 4), (10, 10), ("10", 10), (" +02 ", 2), ("03", 3)])
+def test_job_preserves_valid_integer_retry_count(value, expected):
+    manager = FeatureJobManager(auto_start=False)
+    job_id = manager.create_job({"risk_entities": []}, model="test", retry_count=value)
+    assert manager.get_job(job_id)["retry_count"] == expected
+
+
+def test_restored_job_bounds_attempts_without_rewriting_historical_setting(tmp_path):
+    store = SQLiteFeatureJobStore(SQLiteDatabase(tmp_path / "history.sqlite"))
+    manager = FeatureJobManager(auto_start=False, persistence=store)
+    job_id = manager.create_job({"risk_entities": [entity("node-a", 90)]}, model="test", timeout=7)
+    saved = store.load_job(job_id)
+    saved["retry_count"] = 50
+    store.save(saved)
+    calls = []
+
+    def fail(source, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("HTTP 401 in unstructured text")
+
+    restored = FeatureJobManager(auto_start=False, interrupt_on_restore=False, persistence=store, extractor=fail)
+    restored.run_job(job_id)
+    assert len(calls) == 11
+    assert all(call == calls[0] for call in calls)
+    assert calls[0]["timeout"] == 7 and calls[0]["model"] == "test"
+    assert store.load_job(job_id)["retry_count"] == 50
+    assert restored.get_job(job_id)["entities"][0]["status"] == "failed"
+    retries = [event for event in restored.list_events(job_id) if event["type"] == "entity_retrying"]
+    assert [(e["attempt"], e["retry_count"]) for e in retries] == [(i, 10) for i in range(1, 11)]
+
+
+@pytest.mark.parametrize(("first_response", "recovers"), [
+    (400, False), (401, False), (403, False), (404, False), (405, False), (410, False),
+    (415, False), (422, False), (408, True), (409, True), (429, True), (500, True),
+    (503, True), ("timeout", True), ("bad-json", True), ("missing-field", True),
+])
+def test_job_classifies_provider_cause_and_preserves_attempt_evidence(tmp_path, monkeypatch, first_response, recovers):
+    requests = []
+
+    def opener(request, timeout):
+        requests.append((request.full_url, request.data, timeout))
+        content = '{"features":[]}'
+        if len(requests) == 1:
+            if isinstance(first_response, int):
+                raise HTTPError(request.full_url, first_response, "fixture", {}, BytesIO(b"offline"))
+            if first_response == "timeout":
+                raise TimeoutError("fixture")
+            content = "not JSON" if first_response == "bad-json" else '{"features":[{}]}'
+        return BytesIO(json.dumps({"message": {"content": content}}).encode())
+
+    database = SQLiteDatabase(tmp_path / "job.sqlite")
+    client = OllamaModelClient("http://offline.invalid", opener=opener)
+    extractor = partial(extract_features_for_entity, model_client=client,
+                        ledger_repository=OperationalLedgerRepository(database))
+    monkeypatch.setattr("logrisk.feature_extractor_ollama.TRACE_LOGGER", AITraceLogger(tmp_path / "traces.jsonl"))
+    manager = FeatureJobManager(extractor=extractor, auto_start=False, persistence=SQLiteFeatureJobStore(database))
+    job_id = manager.create_job({"risk_entities": [entity("node-a", 90)]}, model="test", timeout=7,
+                                cache_enabled=False, retry_count=3)
+    manager.run_job(job_id)
+    expected_calls = 2 if recovers else 1
+    assert len(requests) == expected_calls
+    assert requests == [requests[0]] * expected_calls
+    assert requests[0][2] == 7 and json.loads(requests[0][1])["model"] == "test"
+    assert manager.get_job(job_id)["entities"][0]["status"] == ("completed" if recovers else "failed")
+    events = [e for e in manager.list_events(job_id) if e["type"] == "entity_retrying"]
+    assert len(events) == expected_calls - 1
+    with database.connect() as connection:
+        rows = connection.execute(
+            "SELECT logical_call_id, attempt_index FROM operational_physical_calls ORDER BY attempt_index"
+        ).fetchall()
+    assert len({r["logical_call_id"] for r in rows}) == 1
+    assert [r["attempt_index"] for r in rows] == list(range(expected_calls))
+
+
+def test_missing_provider_credential_finishes_entity_before_http(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOGRISK_TEST_MISSING_KEY", raising=False)
+    monkeypatch.setattr("logrisk.feature_extractor_ollama.TRACE_LOGGER", AITraceLogger(tmp_path / "traces.jsonl"))
+    client = OpenAICompatibleModelClient("http://offline.invalid", api_key_env="LOGRISK_TEST_MISSING_KEY",
+                                         opener=lambda *a, **kw: pytest.fail("unexpected HTTP request"))
+    manager = FeatureJobManager(extractor=partial(extract_features_for_entity, model_client=client), auto_start=False)
+    job_id = manager.create_job({"risk_entities": [entity("a", 90), entity("b", 90)]}, model="test",
+                                provider="openai_compatible", cache_enabled=False, retry_count=3)
+    manager.run_job(job_id)
+    assert [e["status"] for e in manager.get_job(job_id)["entities"]] == ["failed", "failed"]
+    assert [e["type"] for e in manager.list_events(job_id)].count("entity_failed") == 2
+    assert all(e["type"] != "entity_retrying" for e in manager.list_events(job_id))
 
 
 def test_job_passes_selected_prompt_and_job_id_to_extractor():

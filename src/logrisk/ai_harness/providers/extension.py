@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Mapping
 
-from logrisk.ai_harness.model_client import ModelClientError, parse_content_json
+from logrisk.ai_harness.model_client import ModelClientError, ModelConfigurationError, parse_content_json
 from logrisk.ai_harness.providers.extensions.base import ExtensionRequest, ExtensionResponse
 from logrisk.ai_harness.usage_accounting import usage_metadata
 from logrisk.ai_harness.providers.extensions.registry import get_extension_adapter
@@ -59,7 +59,7 @@ class ExtensionModelClient:
         request_options = dict(options or {})
         mode = str(request_options.get("structured_output_mode", "json_schema"))
         if mode not in self.adapter.descriptor.supported_output_modes:
-            raise ModelClientError(f"扩展适配器不支持 structured_output_mode: {mode}")
+            raise ModelConfigurationError(f"扩展适配器不支持 structured_output_mode: {mode}")
         request = ExtensionRequest(
             connection=self.connection,
             messages=messages,

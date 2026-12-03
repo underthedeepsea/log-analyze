@@ -18,10 +18,10 @@ from logrisk.agentic import (
     WorkflowRepository, WorkflowScheduler, WorkflowService, WorkflowWorker, build_role_registry,
 )
 from logrisk.agentic.tools import build_agent_tool_registry
-from logrisk.ai_harness.connections import ConnectionStore
+from logrisk.ai_harness.connections import ConnectionNotFound, ConnectionStore
 from logrisk.ai_harness.evaluator import evaluate_feature_output
 from logrisk.ai_harness.model_profile import ModelProfileRegistry
-from logrisk.ai_harness.prompt_registry import PromptTemplate, SQLitePromptRegistry
+from logrisk.ai_harness.prompt_registry import SQLitePromptRegistry
 from logrisk.ai_harness.providers import create_model_client
 from logrisk.ai_harness.trace_logger import AITraceLogger
 from logrisk.artifact_storage import SharedArtifactStore
@@ -274,13 +274,19 @@ def build_application_container(
         import logrisk.feature_extractor_ollama as feature_extractor
 
         profile_snapshot = kwargs.get("profile_snapshot")
-        profile = profiles.from_snapshot(profile_snapshot) if isinstance(profile_snapshot, dict) else profiles.get(kwargs.get("model_profile_id"))
+        profile = feature_extractor.resolve_feature_profile(profiles, kwargs.get("model_profile_id"), profile_snapshot)
         connection_snapshot = kwargs.get("connection_snapshot")
-        connection = dict(connection_snapshot) if isinstance(connection_snapshot, dict) else connections.get(profile.connection_id)
-        prompt_snapshot = kwargs.get("prompt_snapshot")
-        prompt_template = PromptTemplate(**prompt_snapshot) if isinstance(prompt_snapshot, dict) else None
+        if connection_snapshot is None:
+            try:
+                connection = connections.get(profile.connection_id)
+            except ConnectionNotFound as exc:
+                raise feature_extractor.FeatureConfigurationError(str(exc)) from exc
+        elif isinstance(connection_snapshot, dict) and {"enabled", "provider", "base_url"} <= connection_snapshot.keys():
+            connection = dict(connection_snapshot)
+        else:
+            raise feature_extractor.FeatureConfigurationError("模型连接快照无效")
         if not connection["enabled"]:
-            raise FeatureJobError(f"模型连接已停用: {profile.connection_id}")
+            raise feature_extractor.FeatureConfigurationError(f"模型连接已停用: {profile.connection_id}")
         feature_extractor.PROMPT_REGISTRY = prompts
         feature_extractor.TRACE_LOGGER = traces
         feature_extractor.AI_CACHE = ai_cache
@@ -291,7 +297,7 @@ def build_application_container(
             timeout=float(kwargs.get("timeout") or connection["timeout_seconds"]),
             model_client=create_model_client(connection),
             prompt_id=kwargs.get("prompt_id") or profile.default_prompt_id,
-            prompt_template=prompt_template,
+            prompt_snapshot=kwargs.get("prompt_snapshot"),
             job_id=kwargs.get("job_id"),
             cache_enabled=bool(kwargs.get("cache_enabled", True)),
             model_profile_id=profile.profile_id,

@@ -17,6 +17,10 @@ ID = re.compile(r"^[A-Za-z0-9_-]+$")
 SENSITIVE_CONFIG_KEYS = {"token", "secret", "password", "api_key", "authorization", "access_token", "refresh_token"}
 
 
+class ConnectionNotFound(KeyError):
+    """No provider connection is registered with the given ID."""
+
+
 class ConnectionStore:
     def __init__(self, database: Database) -> None:
         self.database = database
@@ -165,7 +169,7 @@ class ConnectionStore:
                 "SELECT * FROM provider_connections WHERE connection_id = ?", (connection_id,)
             ).fetchone()
         if row is None:
-            raise KeyError(f"连接不存在: {connection_id}")
+            raise ConnectionNotFound(f"连接不存在: {connection_id}")
         return self._public(row)
 
     def list(self) -> list[dict[str, Any]]:

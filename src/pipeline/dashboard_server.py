@@ -1567,7 +1567,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     prompt_id=payload.get("prompt_id") or profile.default_prompt_id,
                     cache_enabled=payload.get("cache_enabled", None),
                     model_profile_id=profile.profile_id,
-                    retry_count=int(payload.get("retry_count", 0)),
+                    retry_count=payload.get("retry_count", 0),
                     provider=connection["provider"],
                     connection_snapshot=connection,
                     profile_snapshot=profile.public_dict(),

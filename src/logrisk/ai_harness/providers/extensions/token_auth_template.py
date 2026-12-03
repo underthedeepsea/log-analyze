@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Mapping
 
-from logrisk.ai_harness.model_client import ModelClientError
+from logrisk.ai_harness.model_client import ModelClientError, ModelConfigurationError
 from logrisk.ai_harness.providers.extensions.base import ExtensionDescriptor, ExtensionRequest
 
 
@@ -25,10 +25,10 @@ class TokenAuthTemplateAdapter:
 
     def validate_connection(self, connection: Mapping[str, Any]) -> None:
         if str(connection.get("adapter_id") or "") != self.descriptor.adapter_id:
-            raise ModelClientError("扩展连接 adapter_id 与 Token 鉴权模板不匹配")
+            raise ModelConfigurationError("扩展连接 adapter_id 与 Token 鉴权模板不匹配")
         credentials = connection.get("credential_envs")
         if not isinstance(credentials, Mapping) or not str(credentials.get("access_token") or ""):
-            raise ModelClientError("Token 鉴权模板需要 access_token 环境变量映射")
+            raise ModelConfigurationError("Token 鉴权模板需要 access_token 环境变量映射")
 
     def check_connection(self, connection: Mapping[str, Any]) -> dict[str, Any]:
         try:
@@ -45,7 +45,7 @@ class TokenAuthTemplateAdapter:
         env_name = str(dict(connection.get("credential_envs") or {}).get(name) or "")
         value = os.environ.get(env_name)
         if not env_name or not value:
-            raise ModelClientError(f"未配置环境变量: {env_name or name}")
+            raise ModelConfigurationError(f"未配置环境变量: {env_name or name}")
         return value
 
     # INTERNAL ADAPTATION AREA: construct headers without changing core Provider files.
@@ -67,7 +67,7 @@ class TokenAuthTemplateAdapter:
         headers: Mapping[str, str],
         body: Mapping[str, Any],
     ) -> Any:
-        raise ModelClientError("Token 鉴权模板需在内部环境补全后才能调用")
+        raise ModelConfigurationError("Token 鉴权模板需在内部环境补全后才能调用")
 
     # INTERNAL ADAPTATION AREA: return only the model's text content.
     def extract_content(self, response: Any) -> str:
@@ -77,4 +77,4 @@ class TokenAuthTemplateAdapter:
 
     def generate_content(self, request: ExtensionRequest) -> str:
         self.validate_connection(request.connection)
-        raise ModelClientError("Token 鉴权模板需在内部环境补全后才能调用")
+        raise ModelConfigurationError("Token 鉴权模板需在内部环境补全后才能调用")

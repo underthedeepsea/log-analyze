@@ -11,6 +11,10 @@ class ModelClientError(RuntimeError):
         self.status = status
 
 
+class ModelConfigurationError(ModelClientError):
+    """The same request cannot succeed with the current provider configuration."""
+
+
 def parse_content_json(content: str) -> dict[str, Any]:
     try:
         parsed = json.loads(content)

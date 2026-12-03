@@ -14,7 +14,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping
+from urllib.error import HTTPError
 
+from logrisk.ai_harness.model_client import ModelConfigurationError
 from logrisk.approval_dedup import (
     InMemoryApprovalGroupStore,
     approval_identity,
@@ -29,11 +31,14 @@ from logrisk.feature_extractor_ollama import (
     DEFAULT_OLLAMA_URL,
     FEATURE_PROMPT_ID,
     IMPORTANCE_LEVELS,
+    FeatureConfigurationError,
     extract_features_for_entity,
 )
 from logrisk.processing_metrics import ProcessingMetricsStore
 
 
+MAX_ENTITY_RETRIES = 10
+_PERMANENT_HTTP_ERRORS = {400, 401, 403, 404, 405, 410, 415, 422}
 _UNUSABLE_ENTITY_SCOPE = {"ambiguous_entity", "entity_scope_unverified"}
 
 
@@ -132,6 +137,20 @@ def _sanitize_job_payload(value: Mapping[str, Any]) -> Dict[str, Any]:
     if prompt_snapshot is not None:
         safe["prompt_snapshot"] = prompt_snapshot
     return safe
+
+
+def _permanent_extraction_failure(error: BaseException) -> bool:
+    # Provider and extractor wrappers preserve the cause, including after redaction.
+    seen: set[int] = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, (FeatureConfigurationError, ModelConfigurationError)):
+            return True
+        if isinstance(cause, HTTPError) and cause.code in _PERMANENT_HTTP_ERRORS:
+            return True
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return False
 
 
 def _invoke_extractor(
@@ -953,7 +972,7 @@ class FeatureJobManager:
         prompt_id: str | None = None,
         cache_enabled: bool | None = None,
         model_profile_id: str | None = None,
-        retry_count: int = 0,
+        retry_count: int | str = 0,
         provider: str = "ollama",
         connection_snapshot: dict[str, Any] | None = None,
         profile_snapshot: dict[str, Any] | None = None,
@@ -969,11 +988,15 @@ class FeatureJobManager:
         if timeout <= 0:
             raise FeatureJobError("模型 timeout 必须大于 0")
         try:
+            if type(retry_count) is not int and (not isinstance(retry_count, str) or "_" in retry_count):
+                raise ValueError
             normalized_retry_count = int(retry_count)
-        except (TypeError, ValueError) as exc:
-            raise FeatureJobError("自动重试次数必须是非负整数") from exc
-        if normalized_retry_count < 0:
-            raise FeatureJobError("自动重试次数必须是非负整数")
+            if not 0 <= normalized_retry_count <= MAX_ENTITY_RETRIES:
+                raise ValueError
+        except ValueError as exc:
+            raise FeatureJobError(
+                f"自动重试次数必须是 0–{MAX_ENTITY_RETRIES} 的整数", code="invalid_retry_count", status_code=422,
+            ) from exc
 
         job_id = uuid.uuid4().hex
         effective_ledger = ledger_repository if ledger_repository is not None else self.ledger_repository
@@ -2021,7 +2044,7 @@ class FeatureJobManager:
                 record["status"] = "running"
                 self._emit_locked(job, "entity_started", entity_id=record["entity_id"], entity_key=entity_key(record))
             try:
-                retry_count = int(job.get("retry_count") or 0)
+                retry_count = min(MAX_ENTITY_RETRIES, max(0, int(job.get("retry_count") or 0)))
                 for attempt in range(retry_count + 1):
                     try:
                         features = _invoke_extractor(
@@ -2047,7 +2070,7 @@ class FeatureJobManager:
                         )
                         break
                     except Exception as exc:
-                        if attempt >= retry_count:
+                        if attempt >= retry_count or _permanent_extraction_failure(exc):
                             raise
                         with self._lock:
                             record["error"] = str(exc)

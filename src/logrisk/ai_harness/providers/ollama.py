@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from logrisk.ai_harness.model_client import ModelClientError, parse_content_json
+from logrisk.ai_harness.model_client import ModelClientError, ModelConfigurationError, parse_content_json
 from logrisk.ai_harness.usage_accounting import usage_metadata
 
 
@@ -28,9 +28,12 @@ class OllamaModelClient:
     @staticmethod
     def _validate_base_url(base_url: str) -> str:
         normalized = base_url.rstrip("/")
-        parsed = urlparse(normalized)
+        try:
+            parsed = urlparse(normalized)
+        except ValueError as exc:
+            raise ModelConfigurationError("Ollama URL 必须是有效的 http 或 https 地址") from exc
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ModelClientError("Ollama URL 必须是有效的 http 或 https 地址")
+            raise ModelConfigurationError("Ollama URL 必须是有效的 http 或 https 地址")
         return normalized
 
     def generate_json(

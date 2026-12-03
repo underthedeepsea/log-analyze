@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+from http.client import IncompleteRead
+from io import BytesIO
+from urllib.error import HTTPError
 
 import pytest
 
@@ -65,6 +68,22 @@ def test_openai_compatible_client_requires_configured_api_key(monkeypatch):
 
     with pytest.raises(ModelClientError, match="MISSING_REMOTE_KEY"):
         client.generate_json([], {"type": "object"}, model="m", timeout=10)
+
+
+def test_truncated_auth_error_preserves_http_status(monkeypatch):
+    class TruncatedBody(BytesIO):
+        def read(self, *args):
+            raise IncompleteRead(b"", 1)
+
+    def opener(request, timeout):
+        raise HTTPError(request.full_url, 401, "Unauthorized", {}, TruncatedBody())
+
+    monkeypatch.setenv("FIXTURE_API_KEY", "fixture")
+    client = OpenAICompatibleModelClient("https://fixture.invalid", api_key_env="FIXTURE_API_KEY", opener=opener)
+    with pytest.raises(ModelClientError) as failed:
+        client.generate_json([], {}, model="test", timeout=5)
+    assert isinstance(failed.value.__cause__, HTTPError)
+    assert failed.value.__cause__.code == 401
 
 
 def test_provider_factory_selects_connection_type():

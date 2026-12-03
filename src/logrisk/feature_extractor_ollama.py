@@ -77,6 +77,26 @@ class FeatureExtractionError(RuntimeError):
     """Raised when a model provider cannot return valid feature candidates."""
 
 
+class FeatureConfigurationError(FeatureExtractionError):
+    """A fixed extraction setting prevents the job from using this request."""
+
+
+def resolve_feature_profile(
+    registry: ModelProfileRegistry, profile_id: str | None, snapshot: Mapping[str, Any] | None,
+) -> ModelProfile:
+    if snapshot is None:
+        try:
+            return registry.get(profile_id)
+        except (KeyError, ValueError) as exc:
+            raise FeatureConfigurationError(str(exc)) from exc
+    if not isinstance(snapshot, Mapping):
+        raise FeatureConfigurationError("模型 Profile 快照无效")
+    try:
+        return registry.from_snapshot(dict(snapshot))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        raise FeatureConfigurationError("模型 Profile 快照无效") from exc
+
+
 def _validate_base_url(base_url: str) -> str:
     try:
         return OllamaModelClient._validate_base_url(base_url)
@@ -518,37 +538,31 @@ def extract_features_for_entity(
     environment: str = "production",
     scope_key: str = "default",
 ) -> list[Dict[str, Any]]:
-    if profile_snapshot is not None:
-        if not isinstance(profile_snapshot, Mapping):
-            raise FeatureExtractionError("模型 Profile 快照无效")
+    if profile_snapshot is not None or model_profile is None:
         registry = ModelProfileRegistry(profile_config_path) if profile_config_path else MODEL_PROFILES
-        try:
-            profile = registry.from_snapshot(dict(profile_snapshot))
-        except (KeyError, TypeError, ValueError) as exc:
-            raise FeatureExtractionError("模型 Profile 快照无效") from exc
-    elif model_profile is None:
-        registry = ModelProfileRegistry(profile_config_path) if profile_config_path else MODEL_PROFILES
-        profile = registry.get(model_profile_id)
+        profile = resolve_feature_profile(registry, model_profile_id, profile_snapshot)
     else:
         profile = model_profile
     if prompt_snapshot is not None:
         if not isinstance(prompt_snapshot, Mapping):
-            raise FeatureExtractionError("Prompt 快照无效")
+            raise FeatureConfigurationError("Prompt 快照无效")
         try:
             locked_prompt = PromptTemplate(**dict(prompt_snapshot))
         except (TypeError, ValueError) as exc:
-            raise FeatureExtractionError("Prompt 快照无效") from exc
+            raise FeatureConfigurationError("Prompt 快照无效") from exc
         expected_prompt_id = prompt_id or profile.default_prompt_id or FEATURE_PROMPT_ID
         if locked_prompt.prompt_id != expected_prompt_id:
-            raise FeatureExtractionError("Prompt 快照 ID 不匹配")
+            raise FeatureConfigurationError("Prompt 快照 ID 不匹配")
+        if not isinstance(locked_prompt.content, str):
+            raise FeatureConfigurationError("Prompt 快照无效")
         if hashlib.sha256(locked_prompt.content.encode("utf-8")).hexdigest() != locked_prompt.sha256:
-            raise FeatureExtractionError("Prompt 快照哈希不匹配")
+            raise FeatureConfigurationError("Prompt 快照哈希不匹配")
         prompt_template = locked_prompt
     resolved_model = profile.model if profile_snapshot is not None else (model or profile.model)
     if not resolved_model or not resolved_model.strip():
-        raise FeatureExtractionError("必须指定模型")
+        raise FeatureConfigurationError("必须指定模型")
     if timeout <= 0:
-        raise FeatureExtractionError("模型 timeout 必须大于 0")
+        raise FeatureConfigurationError("模型 timeout 必须大于 0")
     normalized_url = _validate_base_url(base_url)
     model_name = resolved_model.strip()
     selected_prompt = prompt_id or profile.default_prompt_id or FEATURE_PROMPT_ID

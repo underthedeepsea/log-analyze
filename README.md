@@ -10,7 +10,7 @@
   <img src="frontend/logo/logrisk-app-icon-orange-v2.png" width="112" alt="LOGRISK 应用图标" />
 </p>
 
-当前版本：`1.48.3`。完整变更记录见 [`releas.md`](releas.md)。
+当前版本：`1.49.0`。完整变更记录见 [`releas.md`](releas.md)。
 
 ### 当前功能与启动方式
 
@@ -247,7 +247,7 @@ bash scripts/dashboard.sh restart
 
 仓库内置 `qwen3.5:4b-mlx`、`qwen3.5:9b-mlx`、`qwen3:1.7b`、`qwen3.6:35b-a3b` 和 `deepseek-v4:flash` Profile。默认 Profile 仍为 `qwen3_1_7b_fast`，默认 Prompt 为 `feature_extract_v3_compact_strict_json_en`。`feature_extract_v4_atomic_evidence_en` 是注册的非默认候选 Prompt，仅用于受控评测，不会自动切换默认；Qwen3.5 4B Profile 继续使用 v3。`qwen3.5:9b-mlx` 使用 262144 tokens 上下文、12000 tokens 推荐输入预算和 2000 tokens 输出预算，默认关闭 Thinking 以提高结构化 JSON 稳定性。
 
-分析任务可配置自动重试 0–3 次。缺少字段、JSON 无效或结构不合法时，会使用同一连接和 Profile 重试，不会隐式降级。AI Cache 默认启用；相同 Evidence、Prompt、Provider、模型、Thinking、有效生成参数和输出 Schema 标识会复用结果。调试时可临时关闭：
+分析任务的每个实体可自动重试 0–10 次（页面默认 1 次）。新任务提交超限值会返回 422。历史任务即使保存了更大值，每轮执行也最多尝试 11 次。明确的配置、鉴权或请求路径错误会在首次出现时结束该实体。限流、超时、服务端暂态错误及无效模型输出可在剩余额度内沿用同一连接、Profile 和单次超时重试。AI Cache 默认启用；相同 Evidence、Prompt、Provider、模型、Thinking、有效生成参数和输出 Schema 标识会复用结果。调试时可临时关闭：
 
 ```bash
 AI_CACHE_ENABLED=0 bash scripts/dashboard.sh restart

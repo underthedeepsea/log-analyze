@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
-from logrisk.agentic.models import AgentRunRequest
+from logrisk.agentic.models import AgentRunRequest, scoped_evidence_summary
 from logrisk.agentic.artifacts import canonical_fingerprint
 from logrisk.agentic.compiler import WorkflowLimits
 from logrisk.agentic.evidence_context import completed_upstream, rule_reference
@@ -35,7 +35,7 @@ class Rules:
 class Packages:
     def list_packages(self):return []
 
-def system(tmp_path,templates=None,rules=None,mutate=None):
+def system(tmp_path,templates=None,rules=None,mutate=None,*,scoped_evidence=False):
     db=SQLiteDatabase(tmp_path/'agent.sqlite3')
     manager=FeatureJobManager(extractor=lambda *a,**k:[],auto_start=False,persistence=SQLiteFeatureJobStore(db),approval_group_store=SQLiteApprovalGroupStore(db),rule_store=SQLiteApprovedRuleStore(db))
     job_id=manager.create_job({'risk_entities':[{'entity_id':'node-a','entity_type':'node','cluster':'prod','risk_score':82,'risk_level':'high','samples':['raw-secret-never-provider'],'top_templates':copy.deepcopy(TEMPLATES if templates is None else templates)}]},model='fake-only')
@@ -69,7 +69,11 @@ def system(tmp_path,templates=None,rules=None,mutate=None):
     definition={'schema_version':'1.0','name':'固定三角色','description':'真实工具材料与模型意见分离','nodes':[{'node_id':'evidence','role_id':'evidence_specialist','depends_on':[]},{'node_id':'rules','role_id':'rule_specialist','depends_on':[]},{'node_id':'feature','role_id':'feature_specialist','depends_on':['evidence','rules']}],'budget':{'max_nodes':3,'max_concurrency':2,'max_tool_calls':20,'timeout_seconds':60},'retry_policy':{'max_attempts':1}}
     workflow=workflows.create_workflow(definition,actor='tester',idempotency_key='definition')
     s.child=child;s.workflows=workflows;s.workflow=workflow;s.runtime=runtime
-    def create():return workflows.create_run(workflow['workflow_id'],source_job_id=job_id,entity_id='node-a',entity_type='node',model_profile_id='profile',prompt_id='agent_plan_v1',actor='tester',roles=('operator',),request_id='req',idempotency_key='workflow-run',evidence_summary={'entity':{'id':'node-a','cluster':'prod'},'template_count':len(TEMPLATES)},runtime_snapshot={'profile_snapshot':{'profile_id':'profile','connection_id':'local','enabled':True},'connection_snapshot':{'connection_id':'local','provider':'ollama','enabled':True},'prompt_id':'agent_plan_v1','prompt_sha256':'fixed'})
+    def create(run_key='workflow-run'):
+        summary = {'entity': {'id': 'node-a', 'cluster': 'prod'}, 'template_count': len(TEMPLATES)}
+        if scoped_evidence:
+            summary = scoped_evidence_summary(manager.get_agent_evidence(job_id, 'node-a'))
+        return workflows.create_run(workflow['workflow_id'],source_job_id=job_id,entity_id='node-a',entity_type='node',model_profile_id='profile',prompt_id='agent_plan_v1',actor='tester',roles=('operator',),request_id='req',idempotency_key=run_key,evidence_summary=summary,runtime_snapshot={'profile_snapshot':{'profile_id':'profile','connection_id':'local','enabled':True},'connection_snapshot':{'connection_id':'local','provider':'ollama','enabled':True},'prompt_id':'agent_plan_v1','prompt_sha256':'fixed'})
     s.create=create
     return s
 
@@ -79,6 +83,7 @@ def execute(s):
 def test_recorded_three_roles_see_material_before_model_and_persist_real_pending(tmp_path):
     s=system(tmp_path);run,result=execute(s)
     assert result['status']=='awaiting_human',result
+    assert result['pending_candidate_count'] == 1
     assert len(s.requests)==3
     assert result['used_tool_calls']==7
     assert s.db
@@ -111,6 +116,135 @@ def test_recorded_three_roles_see_material_before_model_and_persist_real_pending
         import sqlite3
         with s.db.connect() as source:
             target=sqlite3.connect(p/'fake-three-role-final.sqlite3');source.backup(target);target.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_workflow_gate_finishes_without_own_pending_candidate(tmp_path, monkeypatch, legacy):
+    propose = True
+
+    def set_proposal(s, role, output, context):
+        if role == "feature_specialist" and not propose:
+            output["steps"] = []
+
+    s = system(tmp_path, mutate=set_proposal, scoped_evidence=True)
+    pending_run, pending = execute(s)
+    assert pending["status"] == "awaiting_human" and pending["pending_candidate_count"] == 1
+    pending_features = s.manager.get_job(s.job_id)["features"]
+    assert len(pending_features) == 1
+
+    propose = False
+    repository = s.workflows.repository
+    if legacy:
+        def former_finish(run_id):
+            return repository.transition_run(run_id, "awaiting_human", allowed_from={"running"})
+
+        monkeypatch.setattr(repository, "finish_run", former_finish)
+    run_id = s.create("second-run")["workflow_run_id"]
+    completed = s.workflows.execute_run(run_id)
+    assert completed["status"] == "completed" and completed["pending_candidate_count"] == 0
+    assert all(node["status"] == "completed" for node in completed["nodes"])
+    assert sum(request["role"] == "feature_specialist" for request in s.requests) == 2
+    feature = next(node for node in completed["nodes"] if node["role_id"] == "feature_specialist")
+    calls = s.repo.get_run(feature["child_agent_run_id"])["tool_calls"]
+    assert not {"evaluate_candidate", "register_feature_candidate"} & {call["tool_name"] for call in calls}
+    assert s.manager.get_job(s.job_id)["features"] == pending_features
+
+    raw = repository.get_run(run_id)
+    recorded = "awaiting_human" if legacy else "completed"
+    assert raw["status"] == recorded and raw["events"][-1]["type"] == f"workflow_run_{recorded}"
+    assert raw["completed_at"] and completed["events"] == raw["events"]
+    assert s.workflows.get_run(run_id)["status"] == "completed"
+    assert s.workflows.replay(run_id)["pending_candidate_count"] == 0
+    listed = {item["workflow_run_id"]: item["status"] for item in s.workflows.list_runs()}
+    assert listed == {run_id: "completed", pending_run["workflow_run_id"]: "awaiting_human"}
+    snapshot = repository.overview("2099-01-01T12:01:00+00:00", "2000-01-01T12:00:00+00:00", enabled=True)
+    assert {item["run_id"]: item["status"] for item in snapshot["runs"]} == listed
+    assert snapshot["last_hour"] == {"started": 2, "completed": 1, "failed": 0, "awaiting_human": 1}
+    detail = repository.overview_run(run_id)
+    assert detail["status"] == "completed" and detail["candidate_count"] == 0 and detail["evaluator"] is None
+    assert detail["human"] == dict.fromkeys(("pending", "approved", "rejected", "resolved"), 0)
+    assert repository.overview_run(pending_run["workflow_run_id"])["human"]["pending"] == 1
+    with pytest.raises(AgenticError) as cancel:
+        s.workflows.cancel(run_id, idempotency_key="cancel-completed")
+    assert cancel.value.code == "workflow_state_conflict"
+    assert repository.get_run(run_id)["events"] == raw["events"]
+
+
+@pytest.mark.parametrize("problem", [
+    "wrong_child", "wrong_cluster", "missing_candidate", "workflow_summary", "completed_registrar", "terminal_count",
+])
+def test_legacy_wait_with_unavailable_candidate_evidence_stays_unknown(tmp_path, problem):
+    s = system(tmp_path, scoped_evidence=True)
+    other, _ = execute(s)
+    run_id = s.create("second-run")["workflow_run_id"]
+    current = s.workflows.execute_run(run_id)
+    assert current["pending_candidate_count"] == 1
+    feature = next(node for node in current["nodes"] if node["role_id"] == "feature_specialist")
+    child_id = feature["child_agent_run_id"]
+    assert any(artifact["artifact_type"] == "candidate" for artifact in feature["result_summary"]["artifacts"])
+    with s.db.transaction() as connection:
+        if problem == "wrong_child":
+            other_feature = next(node for node in s.workflows.repository.get_run(other["workflow_run_id"])["nodes"]
+                                 if node["role_id"] == "feature_specialist")
+            connection.execute(
+                "UPDATE agent_workflow_nodes SET child_agent_run_id=? WHERE workflow_run_id=? AND node_id=?",
+                (other_feature["child_agent_run_id"], run_id, feature["node_id"]),
+            )
+        elif problem == "wrong_cluster":
+            assert connection.execute(
+                "UPDATE feature_candidates SET candidate_json=json_set(candidate_json,'$.cluster','other') "
+                "WHERE json_extract(candidate_json,'$.agent_run_id')=?",
+                (child_id,),
+            ).rowcount == 1
+        else:
+            assert connection.execute(
+                "DELETE FROM feature_candidates WHERE json_extract(candidate_json,'$.agent_run_id')=?",
+                (child_id,),
+            ).rowcount == 1
+            if problem != "missing_candidate":
+                connection.execute("DELETE FROM agent_artifacts WHERE run_id=? AND artifact_type='candidate'", (child_id,))
+                connection.execute(
+                    "DELETE FROM agent_tool_calls WHERE run_id=? AND tool_name='register_feature_candidate'",
+                    (child_id,),
+                )
+                if problem != "completed_registrar":
+                    connection.execute(
+                        "DELETE FROM agent_run_steps WHERE run_id=? AND tool_name='register_feature_candidate'",
+                        (child_id,),
+                    )
+                if problem != "workflow_summary":
+                    connection.execute(
+                        "UPDATE agent_workflow_nodes SET result_summary_json=json_remove(result_summary_json,'$.artifacts') "
+                        "WHERE workflow_run_id=? AND node_id=?", (run_id, feature["node_id"]),
+                    )
+                if problem != "terminal_count":
+                    connection.execute(
+                        "UPDATE agent_workflow_events SET attributes_json=json_remove(attributes_json,'$.pending_candidate_count') "
+                        "WHERE workflow_run_id=? AND event_type='workflow_run_awaiting_human'", (run_id,),
+                    )
+    run = s.workflows.get_run(run_id)
+    assert run["status"] == "awaiting_human" and run["pending_candidate_count"] is None
+    repository = s.workflows.repository
+    overview = repository.overview_run(run_id)
+    assert overview["status"] == "awaiting_human" and overview["human"] is None
+    assert overview["candidate_count"] is None
+    listed = {item["workflow_run_id"]: item for item in s.workflows.list_runs()}
+    assert listed[run_id]["status"] == "awaiting_human" and listed[run_id]["pending_candidate_count"] is None
+    summary = repository.overview("2099-01-01T12:01:00+00:00", "2000-01-01T12:00:00+00:00", enabled=True)
+    assert {item["run_id"]: item["status"] for item in summary["runs"]}[run_id] == "awaiting_human"
+    assert summary["last_hour"]["awaiting_human"] == 2
+
+
+def test_workflow_gate_counts_a_resolved_candidate_against_its_registration_receipts(tmp_path):
+    s = system(tmp_path, scoped_evidence=True)
+    run, pending = execute(s)
+    feature = s.manager.get_job(s.job_id)["features"][0]
+    s.manager.update_feature(s.job_id, feature["candidate_id"], {"status": "rejected"})
+    repository = s.workflows.repository
+    detail = repository.overview_run(run["workflow_run_id"])
+    assert pending["pending_candidate_count"] == 1
+    assert detail["status"] == "completed" and detail["candidate_count"] == 1
+    assert detail["pending_candidate_count"] == 0 and detail["human"]["rejected"] == 1
 
 def test_same_counts_changed_real_content_changes_model_input_and_bound_reference(tmp_path):
     a=system(tmp_path/'a');_,ra=execute(a)
@@ -231,7 +365,7 @@ def test_completed_upstream_from_another_workflow_is_rejected(tmp_path):
     assert exc.value.code=='agent_upstream_scope_invalid'
 
 
-def _http_planner(repository,requests):
+def _http_planner(repository,requests,*,propose=True):
     def planner(run):
         class Client:
             def generate_json(self,messages,schema,**kw):
@@ -243,6 +377,8 @@ def _http_planner(repository,requests):
                 output={'goal':'分析锁定材料','assessment':{'role_id':ctx['role_id'],'context_hash':ctx['context_hash'],'conclusion':'基于真实模板形成HTTP入口意见','template_refs':hashes,'rule_refs':[rule_reference(x) for x in ctx['approved_rules']['items']],'upstream_refs':[x['artifact_id'] for x in ctx['upstream_assessments']],'limitations':['实际影响与根因未知，待人工审批']},'steps':[] if ctx['role_id']!='feature_specialist' else [{'step_id':'eval','tool_name':'evaluate_candidate','arguments':{'feature':feature}},{'step_id':'register','tool_name':'register_feature_candidate','arguments':{'feature':feature}}]}
                 if ctx.get('schema_version')=='expert_context_v3':
                     output['assessment']={'schema_version':'expert_analysis_v3','role_id':ctx['role_id'],'context_hash':ctx['context_hash'],'template_refs':hashes,'rule_refs':[rule_reference(x) for x in ctx['approved_rules']['items']],'upstream_refs':[x['artifact_id'] for x in ctx['upstream_assessments']],'analyses':[{'kind':'manual_guidance','status':'guidance','fact_refs':hashes,'text':'逐模板核对不同异常的对象和时间，不推断同一根因。','missing_evidence':[],'manual_checks':['人工核对相应对象事件，影响与恢复未知。']}],'limitations':['离线fake只验证程序路径；根因和恢复未知，等待人工审批。']}
+                if not propose:
+                    output["steps"] = []
                 return output
         return ModelAgentPlanner(Client(),model='recording-fake',prompt_content='三角色真实证据',timeout=30)
     return planner
@@ -250,11 +386,12 @@ def _http_planner(repository,requests):
 def _three_role_definition():
     return {'schema_version':'1.0','name':'HTTP三角色','description':'两入口同合同','nodes':[{'node_id':'evidence','role_id':'evidence_specialist','depends_on':[]},{'node_id':'rules','role_id':'rule_specialist','depends_on':[]},{'node_id':'feature','role_id':'feature_specialist','depends_on':['evidence','rules']}],'budget':{'max_nodes':3,'max_concurrency':2,'max_tool_calls':20,'timeout_seconds':30},'retry_policy':{'max_attempts':1}}
 
-def test_dashboard_http_entry_records_three_actual_model_contexts(tmp_path):
+@pytest.mark.parametrize("propose", [True, False])
+def test_dashboard_http_entry_records_three_actual_model_contexts(tmp_path, propose):
     import time
     from tests.test_agent_workflow_api import _serve,_request,_entity
     server,thread,manager,base=_serve(tmp_path,workflows=True);requests=[]
-    server.agent_runs.runtime.planner=_http_planner(server.agent_runs.repository,requests)
+    server.agent_runs.runtime.planner=_http_planner(server.agent_runs.repository,requests,propose=propose)
     try:
         job=manager.create_job({'risk_entities':[_entity()]},model='fake',min_score=40)
         status,wf=_request(base+'/api/agent-workflows','POST',_three_role_definition(),{'Idempotency-Key':'definition-http'})
@@ -262,17 +399,23 @@ def test_dashboard_http_entry_records_three_actual_model_contexts(tmp_path):
         status,run=_request(base+f"/api/agent-workflows/{wf['workflow_id']}/runs",'POST',{'source_job_id':job,'entity_id':'node-a','model_profile_id':'qwen3_5_9b_mlx','prompt_id':'agent_plan_v1'},{'Idempotency-Key':'run-http'})
         assert status==202
         for _ in range(100):
-            current=server.agent_workflows.get_run(run['workflow_run_id'])
-            if current['status'] in ('awaiting_human','failed'):break
+            status,current=_request(base+f"/api/agent-workflow-runs/{run['workflow_run_id']}")
+            assert status == 200
+            if current['status'] in ('awaiting_human','completed','failed'):break
             time.sleep(.02)
-        assert current['status']=='awaiting_human',current
-        assert len(requests)==3 and current['used_tool_calls']==7
+        assert current['status']==('awaiting_human' if propose else 'completed'),current
+        assert current["pending_candidate_count"] == int(propose)
+        assert len(requests)==3 and current['used_tool_calls']==(7 if propose else 5)
         assert all(x['scope']['source_job_id']==job for x in requests)
-        assert manager.get_job(job)['features'][0]['status']=='pending'
+        assert [item["status"] for item in manager.get_job(job)["features"]] == (["pending"] if propose else [])
+        status, detail = _request(base + f"/api/stream-overview/workflow-runs/{run['workflow_run_id']}")
+        assert status == 200 and detail["status"] == current["status"]
+        assert detail["human"]["pending"] == int(propose)
     finally:
         server.shutdown();server.server_close();thread.join(timeout=2)
 
-def test_django_http_entry_uses_same_shared_three_role_contract(tmp_path,monkeypatch):
+@pytest.mark.parametrize("propose", [True, False])
+def test_django_http_entry_uses_same_shared_three_role_contract(tmp_path,monkeypatch,propose):
     import os
     os.environ.setdefault('DJANGO_SETTINGS_MODULE','tests.django_test_project.settings')
     import django
@@ -285,7 +428,7 @@ def test_django_http_entry_uses_same_shared_three_role_contract(tmp_path,monkeyp
     from tests.test_agent_workflow_api import _entity
     config=replace(ApplicationConfig.for_test(project_root=Path(__file__).resolve().parents[1],state_root=tmp_path/'state'),output_root=tmp_path/'output',agentic_enabled=True,agent_workflows_enabled=True)
     container=build_application_container(config);container.feature_jobs.auto_start=False
-    requests=[];container.agent_runs.runtime.planner=_http_planner(container.agent_runs.repository,requests)
+    requests=[];container.agent_runs.runtime.planner=_http_planner(container.agent_runs.repository,requests,propose=propose)
     monkeypatch.setattr(views,'get_container',lambda:container)
     monkeypatch.setattr(views,'get_config',lambda:config)
     monkeypatch.setattr(views,'require_django_write_access',lambda request:RequestIdentity('test-operator',('operator',),'django-req',True,'test-fixture','127.0.0.1'))
@@ -298,11 +441,15 @@ def test_django_http_entry_uses_same_shared_three_role_contract(tmp_path,monkeyp
     req=RequestFactory().post('/api/agent-workflows/'+wf['workflow_id']+'/runs',data=json.dumps({'source_job_id':job,'entity_id':'node-a','model_profile_id':'qwen3_5_9b_mlx','prompt_id':'agent_plan_v1'}),content_type='application/json',HTTP_IDEMPOTENCY_KEY='run-django')
     response=views.workflow_detail(req,wf['workflow_id'],view='runs')
     assert response.status_code==202,response.content
-    run=json.loads(response.content);current=container.agent_workflows.get_run(run['workflow_run_id'])
-    assert current['status']=='awaiting_human',current
-    assert len(requests)==3 and current['used_tool_calls']==7
+    run_id = json.loads(response.content)["workflow_run_id"]
+    response = views.workflow_run_detail(RequestFactory().get(f"/api/agent-workflow-runs/{run_id}"), run_id)
+    assert response.status_code == 200
+    current = json.loads(response.content)
+    assert current['status']==('awaiting_human' if propose else 'completed'),current
+    assert current["pending_candidate_count"] == int(propose)
+    assert len(requests)==3 and current['used_tool_calls']==(7 if propose else 5)
     assert all(x['scope']['source_job_id']==job for x in requests)
-    assert container.feature_jobs.get_job(job)['features'][0]['status']=='pending'
+    assert [item["status"] for item in container.feature_jobs.get_job(job)["features"]] == (["pending"] if propose else [])
 
 def test_workflow_cancel_preserves_actual_prefetch_consumption(tmp_path):
     fired=[]

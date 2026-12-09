@@ -39,7 +39,7 @@ from logrisk.incremental_sources import (
     parse_kafka_enabled,
     source_capabilities,
 )
-from logrisk.input_jobs import InputJobConfig
+from logrisk.input_jobs import InputJobConfig, is_retryable_input_error
 from logrisk.knowledge_packages.service import KnowledgePackageService
 from logrisk.knowledge_packages.asset_adapters import build_domain_adapter_registry
 from logrisk.kafka_adapter import KafkaPythonConsumerAdapter
@@ -83,6 +83,9 @@ from logrisk.sqlite_stores import (
     SQLiteUploadSessionStore,
 )
 from logrisk.streaming_state import StreamingConflictError, StreamingStateRepository, StreamingTaskBusyError
+from logrisk.streaming_observability.repository import ObservabilityError, ObservabilityRepository as KafkaObservabilityRepository, writer_key
+from logrisk.streaming_observability.service import ObservabilityService
+from logrisk.operational_ledgers import OperationalLedgerRepository
 from logrisk.upload_sessions import UploadConfig
 from pipeline.manual_import_pipeline import analyze_records
 
@@ -169,9 +172,9 @@ class ApplicationContainer:
     govern_drain_result: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     input_analyzer: Callable[..., dict[str, Any]] | None = None
     input_analyzer_accepts_config: bool = True
-    run_input_job: Callable[[str], None] | None = None
+    run_input_job: Callable[..., None] | None = None
     create_recompute_input_job: Callable[[str], dict[str, Any]] | None = None
-    run_kafka_task: Callable[[str, dict[str, str]], None] | None = None
+    run_kafka_task: Callable[..., None] | None = None
     kafka_adapters: dict[str, KafkaConsumerAdapter] = field(default_factory=dict)
 
     def source_capabilities(self) -> dict[str, dict[str, Any]]:
@@ -181,10 +184,13 @@ class ApplicationContainer:
             active_tasks=self.streaming_state.count_active_tasks(source_kind="kafka"),
         )
 
-    def kafka_source(self, configuration: dict[str, Any]) -> KafkaIncrementalSource:
+    def kafka_source(self, configuration: dict[str, Any], **scope: Any) -> KafkaIncrementalSource:
         if not self.config.kafka_enabled:
             raise IncrementalSourceError("Kafka 消费适配器未启用，无法启动消费")
-        return KafkaIncrementalSource(configuration, adapters=self.kafka_adapters)
+        return KafkaIncrementalSource(configuration, adapters=self.kafka_adapters, **scope)
+
+    def streaming_observability(self) -> ObservabilityService:
+        return ObservabilityService(KafkaObservabilityRepository(self.database), kafka_enabled=self.config.kafka_enabled)
 
     def recover_agent_runs(self, submit: Callable[[str], None] | None = None) -> list[str]:
         """Recover persisted local Agent runs only when the feature is explicitly enabled."""
@@ -232,6 +238,7 @@ def build_application_container(
         migrate=config.migrate_database,
     )
     runtime_config = config.runtime_config or _load_runtime_config(config, root)
+    operational_ledger = OperationalLedgerRepository(database)
 
     connections = ConnectionStore(database)
     connections.seed_defaults(config.default_ollama_url)
@@ -291,6 +298,11 @@ def build_application_container(
             provider=connection["provider"],
             model_profile=profile,
             connection_snapshot=connection,
+            ledger_repository=operational_ledger,
+            analysis_run_id=kwargs.get("analysis_run_id"),
+            analysis_member_id=kwargs.get("analysis_member_id"),
+            environment=str(kwargs.get("environment") or "production"),
+            scope_key=str(kwargs.get("scope_key") or "default"),
         )
 
     def validate_replay_output(snapshot: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]:
@@ -423,7 +435,6 @@ def build_application_container(
     knowledge_packages = KnowledgePackageService(
         database,
         artifact_store,
-        app_version="1.38.0",
         adapters=build_domain_adapter_registry(
             prompt_registry=prompts,
             drain_quality=drain_quality,
@@ -446,6 +457,8 @@ def build_application_container(
             prompt_content=prompt.content,
             timeout=float(run["timeout_seconds"]),
             options=profile.build_model_options(),
+            ledger_repository=operational_ledger,
+            caller_id=run["run_id"],
         )
 
     agent_runs = None
@@ -469,7 +482,7 @@ def build_application_container(
     input_jobs = SQLiteInputJobStore(
         InputJobConfig(output_dir=output_root / "uploads", artifact_store=artifact_store), database
     )
-    streaming_state = StreamingStateRepository(database)
+    streaming_state = StreamingStateRepository(database, operational_ledger)
     kafka_adapters: dict[str, KafkaConsumerAdapter] = {}
     if config.kafka_enabled:
         adapter = KafkaPythonConsumerAdapter()
@@ -549,7 +562,7 @@ def build_application_container(
         release_readiness=release_readiness,
     )
 
-    def govern_drain_result(result: dict[str, Any]) -> dict[str, Any]:
+    def govern_drain_result(result: dict[str, Any], *, record_catalog: bool = True) -> dict[str, Any]:
         def active_templates(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             governed = [container.drain_quality.templates.apply_override(item) for item in items]
             return [item for item in governed if item.get("template_governance_status") not in {"ignored", "deleted"}]
@@ -564,7 +577,7 @@ def build_application_container(
         for template in result.get("top_templates") or []:
             if template.get("template_hash") and template.get("template"):
                 catalog_rows.append(dict(template, risk_levels=sorted(risk_levels.get(str(template["template_hash"]), set()))))
-        if catalog_rows:
+        if catalog_rows and record_catalog:
             container.drain_quality.templates.import_templates(catalog_rows)
         governed = dict(result)
         governed["top_templates"] = active_templates(result.get("top_templates") or [])
@@ -597,24 +610,62 @@ def build_application_container(
             )
             return result
 
-    def run_input_job(input_job_id: str) -> None:
+    def run_input_job(input_job_id: str, *, raise_retryable: bool = False) -> None:
+        try:
+            ownership = KafkaObservabilityRepository(container.database)
+            with ownership.control_lock("file-input:" + input_job_id):
+                process_input_job(input_job_id, raise_retryable=raise_retryable)
+        except ObservabilityError as exc:
+            if exc.code != "source_busy":
+                raise
+            if raise_retryable:
+                raise StreamingTaskBusyError("输入任务已被其他 Worker 占用") from exc
+
+    def process_input_job(input_job_id: str, *, raise_retryable: bool) -> None:
         job = container.input_jobs.get_job(input_job_id)
-        source_path = container.input_jobs.resolve_source_path(job)
+        if job.get("status") == "completed":
+            return
         config_path = job.get("drain_config_path") or root / "configs" / "drain3_recommended.ini"
-        if not job.get("streaming_task_id"):
-            source = FileIncrementalSource(source_path, filename=job["filename"])
-            config_hash = hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
-            streaming_task = container.streaming_state.create_or_load(
-                descriptor=source.descriptor(),
-                config_hash=config_hash,
-            )
-            container.streaming_state.attach_input_job(streaming_task["task_id"], input_job_id)
-            job["streaming_task_id"] = streaming_task["task_id"]
-            container.input_jobs.write_job(input_job_id, job)
-        job.update({"status": "running", "stage": "reading", "started_at": utc_now()})
-        container.input_jobs.write_job(input_job_id, job)
+        isolated = job.get("side_effect_policy") == "isolated_recompute"
         input_completed = False
         try:
+            source_path = container.input_jobs.resolve_source_path(job)
+            task_id = job.get("streaming_task_id")
+            expected_digest = None
+            identity = {}
+            if task_id:
+                task = container.streaming_state.get_task(task_id)
+                identity = (task.get("source") or {}).get("identity") or {}
+                expected_digest = identity.get("identity_digest")
+            else:
+                try:
+                    manifest = container.upload_store.get(job["upload_id"])
+                except KeyError:
+                    manifest = None
+                if manifest is not None:
+                    if manifest.get("status") != "completed" or source_path != container.upload_store.source_path(job["upload_id"]):
+                        raise ValueError("输入任务没有绑定到已完成的上传 Artifact")
+                    expected_digest = manifest.get("sha256")
+                    if not isinstance(expected_digest, str) or len(expected_digest) != 64:
+                        raise ValueError("已完成上传缺少可信 SHA-256")
+            source = FileIncrementalSource(
+                source_path,
+                filename=job["filename"],
+                expected_content_digest=expected_digest if not task_id else None,
+                environment=identity.get("environment", "production"),
+                scope_key=identity.get("scope_key", "default"),
+            )
+            if not task_id:
+                config_hash = hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
+                streaming_task = container.streaming_state.create_or_load(
+                    descriptor=source.descriptor(),
+                    config_hash=config_hash,
+                    task_id="stream_" + hashlib.sha256(input_job_id.encode()).hexdigest()[:32],
+                )
+                container.streaming_state.attach_input_job(streaming_task["task_id"], input_job_id)
+                job["streaming_task_id"] = streaming_task["task_id"]
+            job.update({"status": "running", "stage": "reading", "started_at": utc_now()})
+            container.input_jobs.write_job(input_job_id, job)
             result = run_large_file_pipeline(
                 input_job_id=input_job_id,
                 input_path=source_path,
@@ -625,12 +676,17 @@ def build_application_container(
                 progress_callback=lambda progress: container.input_jobs.write_progress(input_job_id, progress),
                 semantic_snapshot=job.get("semantic_dictionary_snapshot"),
                 risk_semantics=container.risk_semantics,
-                node_risks=(None if job.get("side_effect_policy") == "isolated_recompute" else container.node_risks),
-                multi_source=(None if job.get("side_effect_policy") == "isolated_recompute" else container.multi_source),
+                node_risks=None if isolated else container.node_risks,
+                multi_source=None if isolated else container.multi_source,
                 streaming_repository=container.streaming_state,
                 resume_task_id=job["streaming_task_id"],
+                file_source=source,
+                environment=source.environment,
+                scope_key=source.scope_key,
+                ledger_repository=operational_ledger if expected_digest and not isolated else None,
+                record_unclassified=not isolated,
             )
-            result = govern_drain_result(result)
+            result = govern_drain_result(result, record_catalog=not isolated)
             container.input_jobs.write_result(input_job_id, result)
             job.update({"status": "completed", "stage": "completed", "completed_at": utc_now(), "error": None})
             container.input_jobs.write_job(input_job_id, job)
@@ -645,6 +701,8 @@ def build_application_container(
         except StreamingTaskBusyError:
             # Another Worker owns the streaming lease and the shared input-job
             # status. This invocation must not publish a terminal state.
+            if raise_retryable:
+                raise
             return
         except BaseException as exc:
             if input_completed:
@@ -652,7 +710,8 @@ def build_application_container(
                     raise
                 return
             message = str(exc).strip() or type(exc).__name__
-            interrupted = not isinstance(exc, Exception)
+            retryable = raise_retryable and is_retryable_input_error(exc)
+            interrupted = not isinstance(exc, Exception) or retryable
             terminal_status = "interrupted" if interrupted else "failed"
             job.update({"status": terminal_status, "stage": "failed", "completed_at": utc_now(), "error": message})
             try:
@@ -671,16 +730,38 @@ def build_application_container(
             if interrupted:
                 raise
 
-    def run_kafka_task(task_id: str, source_configuration: dict[str, str]) -> None:
-        source = container.kafka_source(source_configuration)
+    def run_kafka_task(
+        task_id: str, source_configuration: dict[str, str], *, source: KafkaIncrementalSource | None = None,
+    ) -> None:
+        if source is None:
+            source = container.kafka_source(source_configuration)
+            try:
+                observed = KafkaObservabilityRepository(container.database)
+                with observed.control_lock(writer_key(source.configuration)):
+                    observed.require_legacy_writer(source.configuration)
+                    run_kafka_task(task_id, source_configuration, source=source)
+            except ObservabilityError as exc:
+                if exc.code not in {"source_busy", "source_conflict"}:
+                    raise
+            return
+        task = container.streaming_state.get_task(task_id)
+        if source.batch is None and task.get("kafka_batch"):
+            raise StreamingConflictError("连续 Kafka 批次必须由来源 Worker 恢复")
+        drain_config = container.drain_quality.configs
+        config_ref = source.batch or {}
+        config_snapshot = (
+            drain_config.get_version(config_ref["config_id"], config_ref["config_version"])
+            if config_ref.get("config_id") and config_ref.get("config_version") else drain_config.active_snapshot()
+        )
+        directory = config_ref.get("source_id") or task_id
         try:
             run_incremental_pipeline(
                 input_job_id=task_id,
                 source=source,
                 source_name=f"kafka://{source_configuration['topic']}",
-                config_path=container.drain_quality.configs.active_snapshot()["path"],
+                config_path=config_snapshot["path"],
                 rules_path=root / "configs" / "risk_rules.yaml",
-                state_dir=state_root / "dashboard_kafka" / task_id,
+                state_dir=state_root / "dashboard_kafka" / directory,
                 streaming_repository=container.streaming_state,
                 semantic_snapshot=container.semantic_dictionaries.active_snapshot(),
                 risk_semantics=container.risk_semantics,
@@ -688,6 +769,9 @@ def build_application_container(
                 multi_source=container.multi_source,
                 resume_task_id=task_id,
                 stream_batch_records=MAX_STREAM_BATCH_RECORDS,
+                environment=source.environment,
+                scope_key=source.scope_key,
+                ledger_repository=operational_ledger if (source.batch or {}).get("identity") else None,
             )
         except StreamingTaskBusyError:
             return

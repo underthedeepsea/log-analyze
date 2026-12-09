@@ -52,13 +52,16 @@ class WorkflowService:
         return self.repository.create_run(workflow_id, evidence_summary=evidence_summary, runtime_snapshot=runtime_snapshot, **kwargs)
 
     def execute_run(self, run_id: str) -> dict[str, Any]:
-        return self.scheduler.execute(run_id)
+        run = self.scheduler.execute(run_id)
+        if run["status"] in {"completed", "awaiting_human"} and "pending_candidate_count" not in run:
+            return self.get_run(run_id)
+        return run
 
     def list_runs(self, *, limit: int = 100, workflow_id: str | None = None) -> list[dict[str, Any]]:
         return self.repository.list_runs(limit=limit, workflow_id=workflow_id)
 
     def get_run(self, run_id: str) -> dict[str, Any]:
-        return self.repository.get_run(run_id)
+        return self.repository.get_run(run_id, for_display=True)
 
     def replay(self, run_id: str) -> dict[str, Any]:
         return {**self.get_run(run_id), "mode": "read_only"}

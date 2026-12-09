@@ -75,6 +75,7 @@ from logrisk.runtime.service import RuntimeQuotaError, RuntimeService
 from logrisk.semantic.schema import SemanticValidationError
 from logrisk.semantic.store import SemanticDictionaryStore
 from logrisk.streaming_state import StreamingConflictError, StreamingStateRepository
+from logrisk.streaming_observability.repository import ObservabilityError, ObservabilityRepository
 from logrisk.upload_sessions import UploadConfig, UploadSessionStore
 from logrisk.database import DatabaseError, PostgresDatabase, create_database
 from logrisk.database_config import DatabaseConnectionSettings, database_url_from_candidate, resolve_database_runtime
@@ -303,6 +304,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._runtime_identity = identity
         return identity
 
+    def _require_legacy_kafka_writer(self, configuration: dict[str, str]) -> None:
+        try:
+            ObservabilityRepository(self.server.database).require_legacy_writer(configuration)  # type: ignore[attr-defined]
+        except ObservabilityError as exc:
+            raise StreamingConflictError(str(exc)) from exc
+
     def _require_runtime_write_access(self) -> RequestIdentity:
         identity = self._runtime_request_identity()
         path, _ = self._route_parts()
@@ -378,7 +385,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/help":
                 self._serve_help()
                 return
-            if path in {"/", "/review", "/queue", "/export", "/prompts", "/ai-traces", "/ai-observability", "/model-profiles", "/drain-quality", "/benchmark-center", "/rules", "/settings", "/runtime", "/release-readiness", "/node-risks", "/semantic-library", "/multi-source", "/knowledge-packages", "/agent-runs", "/agent-workflows"} or path.startswith("/node-risks/"):
+            if path in {"/", "/streaming", "/streaming-tasks", "/offline-analysis", "/review", "/queue", "/export", "/prompts", "/ai-traces", "/ai-observability", "/model-profiles", "/drain-quality", "/benchmark-center", "/rules", "/settings", "/runtime", "/release-readiness", "/node-risks", "/semantic-library", "/multi-source", "/knowledge-packages", "/agent-runs", "/agent-workflows"} or path.startswith("/node-risks/"):
                 self._serve_frontend()
                 return
             if path == "/config.js":
@@ -861,20 +868,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 result = self.server.input_jobs.get_result_page(match.group(1),cursor=query.get("cursor",[None])[0],limit=int(query.get("limit",["100"])[0]),collection=query.get("collection",["entities"])[0],window_key=query.get("window_key",[None])[0])  # type: ignore[attr-defined]
                 self._json(HTTPStatus.OK, {"result_path": str(self.server.input_jobs.result_path(match.group(1))), "result": result})  # type: ignore[attr-defined]
                 return
-            if path == "/api/streaming/tasks":
-                self._json(HTTPStatus.OK, {"tasks": self.server.streaming_state.list_tasks(  # type: ignore[attr-defined]
-                    limit=int(query.get("limit", ["100"])[0]),
-                )})
-                return
             match = re.fullmatch(r"/api/streaming/tasks/([A-Za-z0-9_-]+)", path)
             if match:
+                if not self.server.api_facade._streaming_read_allowed(self._runtime_request_identity()):  # type: ignore[attr-defined]
+                    raise RuntimeAccessError("流任务需要可信 PACAS/RBAC 身份")
                 self._json(HTTPStatus.OK, self.server.streaming_state.get_task(match.group(1)))  # type: ignore[attr-defined]
-                return
-            if path == "/api/streaming/unknown-templates":
-                self._json(HTTPStatus.OK, {"items": self.server.streaming_state.list_unknown_templates(  # type: ignore[attr-defined]
-                    task_id=query.get("task_id", [None])[0],
-                    limit=int(query.get("limit", ["200"])[0]),
-                )})
                 return
             match = re.fullmatch(r"/api/ai-harness/traces/([A-Za-z0-9_-]+)", path)
             if match:
@@ -980,9 +978,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if workflow_run_match:
                 if not self.server.agent_workflows_enabled:  # type: ignore[attr-defined]
                     raise AgenticError("Agent 工作流功能未启用", code="agent_workflows_disabled", status_code=404)
-                from logrisk.agentic.models import validate_run_scope
+                from logrisk.agentic.models import evidence_selection, scoped_evidence_summary, validate_run_scope
                 job_id, entity_id = validate_run_scope(payload.get("source_job_id"), payload.get("entity_id"))
-                evidence = self.server.manager.get_agent_evidence(job_id, entity_id)  # type: ignore[attr-defined]
+                evidence = self.server.manager.get_agent_evidence(job_id, entity_id, **evidence_selection(payload))  # type: ignore[attr-defined]
                 profile = self.server.model_profiles.get(payload.get("model_profile_id"))  # type: ignore[attr-defined]
                 connection = self.server.connections.get(profile.connection_id)  # type: ignore[attr-defined]
                 prompt = self.server.prompt_registry.load(str(payload.get("prompt_id") or "agent_plan_v1"))  # type: ignore[attr-defined]
@@ -991,7 +989,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     entity_type=str(evidence["entity"].get("type") or ""), model_profile_id=profile.profile_id,
                     prompt_id=prompt.prompt_id, actor=str(identity.actor or "unknown"), roles=tuple(identity.roles),
                     request_id=identity.request_id, idempotency_key=str(self.headers.get("Idempotency-Key") or payload.get("idempotency_key") or ""),
-                    evidence_summary={"entity": evidence["entity"], "risk_score": evidence["risk_score"], "template_count": len(evidence["templates"])},
+                    evidence_summary=scoped_evidence_summary(evidence),
                     runtime_snapshot={"profile_snapshot": profile.public_dict(), "connection_snapshot": connection,
                                       "prompt_id": prompt.prompt_id, "prompt_sha256": prompt.sha256},
                 )
@@ -1026,9 +1024,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     raise AgenticError("Agent 功能未启用", code="agentic_disabled", status_code=404)
                 if not isinstance(payload, dict):
                     raise AgenticError("请求体必须是 JSON object")
-                from logrisk.agentic.models import validate_run_scope
+                from logrisk.agentic.models import evidence_selection, scoped_evidence_summary, validate_run_scope
                 job_id, entity_id = validate_run_scope(payload.get("source_job_id"), payload.get("entity_id"))
-                evidence = self.server.manager.get_agent_evidence(job_id, entity_id)  # type: ignore[attr-defined]
+                evidence = self.server.manager.get_agent_evidence(job_id, entity_id, **evidence_selection(payload))  # type: ignore[attr-defined]
                 profile = self.server.model_profiles.get(payload.get("model_profile_id"))  # type: ignore[attr-defined]
                 connection = self.server.connections.get(profile.connection_id)  # type: ignore[attr-defined]
                 prompt = self.server.prompt_registry.load(str(payload.get("prompt_id") or "agent_plan_v1"))  # type: ignore[attr-defined]
@@ -1044,7 +1042,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if not request.idempotency_key:
                     raise AgenticError("缺少幂等键", code="idempotency_required")
                 locked = {"schema_version": "1.0", "goal": str(payload.get("goal") or "提取可审批日志特征"),
-                          "evidence_summary": {"entity": evidence["entity"], "risk_score": evidence["risk_score"], "template_count": len(evidence["templates"])},
+                          "evidence_summary": scoped_evidence_summary(evidence),
                           "profile_snapshot": profile.public_dict(), "connection_snapshot": connection,
                           "prompt_id": prompt.prompt_id, "prompt_sha256": prompt.sha256}
                 run = self.server.agent_runs.create_run(request, locked_snapshot=locked)  # type: ignore[attr-defined]
@@ -1439,10 +1437,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/streaming/tasks/([A-Za-z0-9_-]+)/resume", path)
             if match:
                 task = self.server.streaming_state.get_task(match.group(1))  # type: ignore[attr-defined]
+                if task.get("kafka_batch"):
+                    raise StreamingConflictError("连续 Kafka 批次必须由来源 Worker 恢复")
                 if task.get("status") not in {"failed", "interrupted"}:
                     raise FeatureJobError("仅失败或中断的流式任务可以恢复")
                 if (task.get("source") or {}).get("kind") == "kafka":
                     configuration = dict((task.get("source") or {}).get("configuration") or {})
+                    self._require_legacy_kafka_writer(configuration)
                     adapter_id = str(configuration.get("adapter_id") or "")
                     if adapter_id not in self.server.source_capabilities()["kafka"]["registered_adapter_ids"]:  # type: ignore[attr-defined]
                         self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {
@@ -1498,6 +1499,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc), "code": "invalid_kafka_source"})
                     return
                 config_path = self.server.drain_quality.configs.active_snapshot()["path"]  # type: ignore[attr-defined]
+                self._require_legacy_kafka_writer(source.configuration)
                 config_hash = hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
                 task = self.server.streaming_state.create_or_load(  # type: ignore[attr-defined]
                     descriptor=source.descriptor(),
@@ -1574,7 +1576,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             match = re.fullmatch(r"/api/jobs/([a-f0-9]+)/entities/([^/]+)/retry", path)
             if match:
-                self.server.manager.retry_entity(match.group(1), match.group(2))  # type: ignore[attr-defined]
+                from logrisk.agentic.models import evidence_selection
+                self.server.manager.retry_entity(match.group(1), unquote(match.group(2)), **evidence_selection(payload))  # type: ignore[attr-defined]
                 self._json(HTTPStatus.ACCEPTED, {"status": "queued"})
                 return
             match = re.fullmatch(r"/api/jobs/([a-f0-9]+)/export", path)
@@ -1615,7 +1618,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {"error": str(exc), "code": code, "error_code": code, "request_id": self._runtime_request_identity().request_id},
             )
         except (FeatureJobError, ProcessingMetricsError, DrainQualityError, SemanticValidationError) as exc:
-            self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "invalid_request", "error_code": "invalid_request", "request_id": self._runtime_request_identity().request_id})
+            code = getattr(exc, "code", "invalid_request")
+            self._json(getattr(exc, "status_code", HTTPStatus.BAD_REQUEST), {"error": str(exc), "code": code, "error_code": code, "request_id": self._runtime_request_identity().request_id})
         except (TypeError, ValueError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "invalid_request", "error_code": "invalid_request", "request_id": self._runtime_request_identity().request_id})
         except Exception:

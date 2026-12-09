@@ -95,7 +95,12 @@
     saveDatabaseCandidate: function (payload) { return jsonRequest("/api/system/database/config", { method: "POST", body: JSON.stringify(payload) }); },
     testDatabaseCandidate: function (payload) { return jsonRequest("/api/system/database/test", { method: "POST", body: JSON.stringify(payload) }); },
     status: function () { return jsonRequest("/api/ollama/status"); },
-    entityAnalysis: function (jobId, entityId, runId) { return jsonRequest("/api/jobs/" + encodeURIComponent(jobId) + "/entities/" + encodeURIComponent(entityId) + "/analysis" + (runId ? "?run_id=" + encodeURIComponent(runId) : "")); },
+    entityAnalysis: function (jobId, entityId, runId, entityKey) {
+      const query = new URLSearchParams();
+      if (runId) query.set("run_id", runId);
+      if (entityKey) query.set("entity_key", entityKey);
+      return jsonRequest("/api/jobs/" + encodeURIComponent(jobId) + "/entities/" + encodeURIComponent(entityId) + "/analysis" + (query.size ? "?" + query : ""));
+    },
     expertOpinions: function (jobId, candidateId) { return jsonRequest("/api/jobs/" + encodeURIComponent(jobId) + "/features/" + encodeURIComponent(candidateId) + "/expert-opinions"); },
     rules: function () { return jsonRequest("/api/rules"); },
     governedRules: function (query) { return jsonRequest("/api/rule-governance/rules" + (query || "")); },
@@ -195,8 +200,8 @@
     createJob: function (result, model, minScore, promptId, modelProfileId, retryCount) {
       return jsonRequest("/api/jobs", { method: "POST", body: JSON.stringify({ result: result, model: model, min_score: Number(minScore), prompt_id: promptId, model_profile_id: modelProfileId, retry_count: Number(retryCount), cache_enabled: true }) });
     },
-    retry: function (jobId, entityId) {
-      return jsonRequest("/api/jobs/" + jobId + "/entities/" + encodeURIComponent(entityId) + "/retry", { method: "POST", body: "{}" });
+    retry: function (jobId, entityId, entityKey) {
+      return jsonRequest("/api/jobs/" + jobId + "/entities/" + encodeURIComponent(entityId) + "/retry", { method: "POST", body: JSON.stringify({ entity_key: entityKey }) });
     },
     update: function (jobId, candidateId, changes) {
       const controller = new AbortController();
@@ -258,7 +263,7 @@
   };
 
   const NAV_GROUPS = [
-    { id: "analysis", label: "识别工作台", items: [["overview", "特征总览"], ["queue", "识别队列"], ["review", "人工审批"], ["export", "导出记录"]] },
+    { id: "analysis", label: "识别工作台", items: [["streamOverview", "流运行总览"], ["overview", "文件上传 / 离线分析 · 特征总览"], ["queue", "识别队列"], ["review", "人工审批"], ["export", "导出记录"]] },
     { id: "ai", label: "AI 工程", items: [["observability", "分析观测"], ["traces", "调用追踪"], ["agentRuns", "Agent 运行"], ["agentWorkflows", "工作流编排"], ["prompts", "Prompt 管理"], ["modelProfiles", "模型画像"]] },
     { id: "risk", label: "规则与风险", items: [["rules", "规则治理"], ["nodeRisks", "服务器风险"], ["multiSource", "多来源关联"], ["semanticLibrary", "风险语义库"]] },
     { id: "governance", label: "数据治理", items: [["streaming", "流式处理"], ["drainQuality", "评测中心 · 模板质量"], ["benchmarkCenter", "评测与基准"], ["knowledgePackages", "知识包中心"]] },
@@ -359,7 +364,9 @@
     if (path === "/agent-workflows") return "agentWorkflows";
     if (path === "/runtime") return "runtime";
     if (path === "/release-readiness") return "releaseReadiness";
-    if (path === "/streaming") return "streaming";
+    if (path === "/streaming" || (path === "/" && !new URLSearchParams(window.location.search).get("job_id"))) return "streamOverview";
+    if (path === "/offline-analysis") return "overview";
+    if (path === "/streaming-tasks") return "streaming";
     if (path === "/prompts") return "prompts";
     if (path === "/model-profiles") return "modelProfiles";
     if (path === "/ai-traces") return "traces";
@@ -375,7 +382,7 @@
   function routeForView(view) {
     return {
       review: "/review", queue: "/queue", export: "/export",
-      benchmarkCenter: "/benchmark-center", runtime: "/runtime", releaseReadiness: "/release-readiness", streaming: "/streaming", prompts: "/prompts", modelProfiles: "/model-profiles", agentRuns: "/agent-runs", agentWorkflows: "/agent-workflows",
+      benchmarkCenter: "/benchmark-center", runtime: "/runtime", releaseReadiness: "/release-readiness", streaming: "/streaming-tasks", overview: "/offline-analysis", streamOverview: "/", knowledgePackages: "/knowledge-packages", prompts: "/prompts", modelProfiles: "/model-profiles", agentRuns: "/agent-runs", agentWorkflows: "/agent-workflows",
       traces: "/ai-traces", observability: "/ai-observability", drainQuality: "/drain-quality", rules: "/rules",
       nodeRisks: "/node-risks", multiSource: "/multi-source", semanticLibrary: "/semantic-library", settings: "/settings",
     }[view] || "/";
@@ -446,15 +453,22 @@
   }
 
   function Workspace(props) {
+    const [selectedEntity, setSelectedEntity] = useState(null);
     const entities = props.snapshot && props.snapshot.entities || [];
     const features = props.snapshot && props.snapshot.features || [];
     return h("section", { className: "workspace-grid" },
       h("div", { className: "surface queue-surface" }, h("div", { className: "surface-head" }, h("b", null, "风险实体与识别状态"), h("span", null, entities.length + " 个实体")),
         props.snapshot && props.snapshot.preview && h("div", { className: "fact-box" }, "分页预览：本页 " + entities.length + " / 全部 " + props.snapshot.entities_total + " 个实体；候选共 " + props.snapshot.features_total + " 条。完整待审批候选请进入审批队列。", props.snapshot.next_cursor && h("button", { className: "text-button", onClick: props.onNextPage }, "下一页")),
         h("div", { className: "entity-list" }, entities.length === 0 && h("div", { className: "empty-state" }, "上传日志后显示识别队列"), entities.map(function (entity) {
-          const traceCount = features.filter(function (feature) { return feature.entity && feature.entity.id === entity.entity_id && feature.trace_id; }).length;
-          return h("div", { className: "entity-row", key: (entity.cluster || "") + "-" + entity.entity_id }, h("div", null, h("b", null, entity.entity_id), h("span", null, (entity.cluster || "default") + " · " + entity.log_count + " 条关联日志 · AI 调用 " + traceCount + " 次")), h("span", { className: "status-chip " + entity.status }, statusNames[entity.status] || entity.status), h("span", { className: "risk-score" }, Number(entity.risk_score || 0).toFixed(0)), h("button", { className: "text-button", onClick: function () { props.onOpenObservability(props.snapshot.job_id || ""); } }, "查看 AI 观测"), traceCount > 0 && h("button", { className: "text-button", onClick: function () { props.onOpenTraces("?job_id=" + encodeURIComponent(props.snapshot.job_id || "")); } }, "查看 Trace"), entity.cache_hit && h("span", { className: "skip-llm" }, "Cache 命中"), entity.status === "rule_matched" && h("span", { className: "skip-llm" }, "跳过 LLM"), entity.status === "failed" && h("button", { className: "text-button", onClick: function () { props.onRetry(entity.entity_id); } }, "重试"));
-        }))),
+          const traceCount = features.filter(function (feature) {
+            return feature.entity && feature.entity.id === entity.entity_id && feature.entity.type === entity.entity_type
+              && feature.cluster === entity.cluster && feature.trace_id;
+          }).length;
+          return h("div", { className: "entity-row", key: entity.entity_key || JSON.stringify([entity.cluster, entity.entity_type, entity.entity_id]) }, h("div", null, h("b", null, entity.entity_id), h("span", null, (entity.cluster || "default") + " · " + (entity.entity_type || "—") + " · " + entity.log_count + " 条关联日志 · AI 调用 " + traceCount + " 次")), h("span", { className: "status-chip " + entity.status }, statusNames[entity.status] || entity.status), h("span", { className: "risk-score" }, Number(entity.risk_score || 0).toFixed(0)), h("button", { className: "text-button", onClick: function () { props.onOpenObservability(props.snapshot.job_id || ""); } }, "查看 AI 观测"), h("button", { className: "text-button", onClick: function () { setSelectedEntity(entity); } }, "查看实体证据"), traceCount > 0 && h("button", { className: "text-button", onClick: function () { props.onOpenTraces("?job_id=" + encodeURIComponent(props.snapshot.job_id || "")); } }, "查看 Trace"), entity.cache_hit && h("span", { className: "skip-llm" }, "Cache 命中"), entity.status === "rule_matched" && h("span", { className: "skip-llm" }, "跳过 LLM"), ["failed", "interrupted"].includes(entity.status) && h("button", { className: "text-button", onClick: function () { props.onRetry(entity.entity_id, entity.entity_key); } }, "重试"));
+        })),
+        selectedEntity && props.snapshot && h(EntityAnalysisPanel, {
+          jobId: props.snapshot.job_id, entityId: selectedEntity.entity_id, entityKey: selectedEntity.entity_key,
+        })),
       h("div", { className: "surface feature-surface" }, h("div", { className: "surface-head" }, h("b", null, "候选与复用特征"), h("span", null, features.length + " 条")),
         h("div", { className: "feature-list" }, features.length === 0 && h("div", { className: "empty-state" }, "识别后显示候选特征"), features.map(function (feature) {
           return h("button", { className: "feature-row " + (props.selectedId === feature.candidate_id ? "active" : ""), key: feature.candidate_id, onClick: function () { props.onSelect(feature.candidate_id); } }, h("div", null, h("b", null, feature.title), h("span", null, (feature.entity && feature.entity.id || "") + " · " + feature.summary)), h("span", { className: "status-chip " + feature.status }, feature.origin === "approved_rule" ? "规则复用" : feature.status));
@@ -1805,7 +1819,7 @@
         h("article", { className: "surface kafka-source-card" }, h("span", { className: "eyebrow" }, "KAFKA SOURCE"), h("h3", null, "Kafka 消费接口"), h("p", null, "Kafka 默认关闭；启用内置适配器后按 Topic、Consumer Group 和分区 Offset 流式消费，每批最多 10,000 条，读取本批高水位后结束。"), h("span", { className: "status-chip " + (sources.kafka && sources.kafka.enabled ? "active" : "disabled") }, sources.kafka && sources.kafka.enabled ? "适配器已注册" : "默认关闭"), h("small", null, "本地依赖：" + (sources.kafka && typeof sources.kafka.dependency_ready === "boolean" ? (sources.kafka.dependency_ready ? "就绪" : "未就绪") : "未知") + " · 连接：未检查 · 活动批次：" + (sources.kafka && sources.kafka.active_tasks != null ? sources.kafka.active_tasks : "—")))),
       h("section", { className: "surface streaming-task-table" }, h("div", { className: "surface-head" }, h("div", null, h("b", null, "流水线任务时间线"), h("span", null, "恢复只从最后一次成功提交的 Checkpoint 开始")), h("span", null, tasks.length + " 条")),
         !tasks.length && h("div", { className: "empty-state compact" }, "暂无流式任务。上传超过 10MB 的日志后会自动创建任务。"),
-        tasks.map(function (task) { const cursor = task.cursor && task.cursor.value || {}; return h("article", { key: task.task_id }, h("div", null, h("b", null, task.task_id), h("small", null, (task.source && task.source.kind || "file") + " · " + timeText(task.updated_at))), h("span", { className: "status-chip " + task.status }, statusText(task)), h("div", { className: "streaming-task-progress" }, h("span", null, "窗口 " + (task.windows_committed || 0)), h("span", null, "Offset " + cursorText(cursor))), h("div", { className: "streaming-task-actions" }, task.error && h("small", null, task.error), ["failed", "interrupted"].includes(task.status) && h("button", { className: "secondary-button", disabled: working === task.task_id, onClick: function () { resume(task.task_id); } }, working === task.task_id ? "恢复中…" : "从 Checkpoint 恢复"))); })),
+        tasks.map(function (task) { const cursor = task.cursor && task.cursor.value || {}; return h("article", { key: task.task_id }, h("div", null, h("b", null, task.task_id), h("small", null, (task.source && task.source.kind || "file") + " · " + timeText(task.updated_at))), h("span", { className: "status-chip " + task.status }, statusText(task)), h("div", { className: "streaming-task-progress" }, h("span", null, "窗口 " + (task.windows_committed || 0)), h("span", null, "Offset " + cursorText(cursor))), h("div", { className: "streaming-task-actions" }, task.error && h("small", null, task.error), ["failed", "interrupted"].includes(task.status) && (task.kafka_batch ? h("small", null, "连续批次请通过受控 CLI 恢复") : h("button", { className: "secondary-button", disabled: working === task.task_id, onClick: function () { resume(task.task_id); } }, working === task.task_id ? "恢复中…" : "从 Checkpoint 恢复")))); })),
       h("section", { className: "surface unknown-template-table" }, h("div", { className: "surface-head" }, h("div", null, h("b", null, "未知模板队列"), h("span", null, "未命中风险语义或风险规则的脱敏模板，供人工进入治理流程")), h("span", null, templates.length + " 条")),
         !templates.length && h("div", { className: "empty-state compact" }, "当前没有待治理的未知模板"),
         templates.map(function (item) { return h("article", { key: item.task_id + ":" + item.template_hash + ":" + item.window_start }, h("div", null, h("b", null, item.component || "unknown"), h("small", null, item.template_hash + " · " + item.window_start)), h("code", null, item.template && item.template.template || "—"), h("span", null, item.occurrence_count + " 次"), h("span", { className: "status-chip " + item.status }, item.status)); })))
@@ -2259,11 +2273,12 @@
 
   function EntityAnalysisPanel(props) {
     const [view, setView] = useState(null), [error, setError] = useState("");
-    useEffect(function () { let active = true; setView(null); setError(""); if (props.jobId && props.entityId) api.entityAnalysis(props.jobId, props.entityId, props.runId).then(function (value) { if (active) setView(value); }).catch(function (reason) { if (active) setError(reason.message); }); return function () { active = false; }; }, [props.jobId, props.entityId, props.runId]);
+    useEffect(function () { let active = true; setView(null); setError(""); if (props.jobId && props.entityId) api.entityAnalysis(props.jobId, props.entityId, props.runId, props.entityKey).then(function (value) { if (active) setView(value); }).catch(function (reason) { if (active) setError(reason.message); }); return function () { active = false; }; }, [props.jobId, props.entityId, props.runId, props.entityKey]);
     if (!props.jobId || !props.entityId) return null;
     const labels = { not_analyzed: "AI 未分析", running: "AI 分析中", analysis_failed: "AI 分析失败", partial: "AI 分析未完成", analysis_available_pending_review: "已分析，待人工核查" };
     return h("section", { className: "surface", "aria-label": "真实问题与AI分析" }, h("h3", null, "真实日志事实"), h("p", null, "事实独立于AI分析保存；日志次数不等于对象数。"), error && h("p", { role: "alert" }, error), !view && !error && h("p", { role: "status" }, "正在读取已有事实…"), view && h(React.Fragment, null,
-      h("p", { role: "status" }, labels[view.ai_state] || view.ai_state), h("p", null, view.facts.entity.id + " · " + (view.facts.window.start || "未知时间") + " 至 " + (view.facts.window.end || "未知时间")),
+      h("p", { role: "status" }, labels[view.ai_state] || view.ai_state), h("p", null, [view.facts.entity.cluster, view.facts.entity.type, view.facts.entity.id].filter(Boolean).join(" / ") + " · " + (view.facts.window.start || "未知时间") + " 至 " + (view.facts.window.end || "未知时间")),
+      view.entity_key && h("details", null, h("summary", null, "实体键"), h("code", null, view.entity_key)),
       view.observed_problems.map(function (problem) { return h("article", { key: problem.fact_ref }, h("b", null, "日志出现次数 " + problem.log_occurrence_count + " · 可证实对象数 " + (problem.proven_object_count === "unknown" ? "未知" : problem.proven_object_count + "（仅已见标识）")), h("pre", { style: { whiteSpace: "pre-wrap", wordBreak: "break-word" } }, problem.description), h("small", null, "模板 " + problem.fact_ref)); }),
       h("h4", null, "AI 待核查解释"), view.opinions.map(function (opinion) { return h("div", { key: opinion.role_id }, h("b", null, opinion.role_id + " · " + (labels[opinion.state] || opinion.state)), opinion.error_code && h("p", null, "失败原因：" + opinion.error_code), opinion.opinion && (opinion.opinion.analyses || []).map(function (block, index) { return h("section", { key: index }, h("p", null, "待核查（" + block.status + "） · " + block.text), h("p", null, "依据：" + block.fact_refs.join("、")), h("p", null, "缺失证据：" + block.missing_evidence.join("、")), h("p", null, "人工核查：" + block.manual_checks.join("、"))); })); })));
   }
@@ -2271,10 +2286,11 @@
   function AgentRunsPage(props) {
     const runs = props.data.items || [], selected = props.data.selected;
     const toolNames = ["get_sanitized_evidence", "find_approved_rules", "inspect_knowledge_assets", "evaluate_candidate", "register_feature_candidate"];
-    const [draft, setDraft] = useState({ source_job_id: "", entity_id: "", model_profile_id: "", prompt_id: "agent_plan_v1", max_steps: 6, max_tool_calls: 10, timeout_seconds: 120, allowed_tools: toolNames });
+    const query = new URLSearchParams(window.location.search);
+    const [draft, setDraft] = useState({ source_job_id: query.get("source_job_id") || "", entity_id: query.get("entity_id") || "", entity_key: query.get("entity_key") || "", model_profile_id: "", prompt_id: "agent_plan_v1", max_steps: 6, max_tool_calls: 10, timeout_seconds: 120, allowed_tools: toolNames });
     const [showCreate, setShowCreate] = useState(false), [creating, setCreating] = useState(false);
     function field(name, value) { setDraft(function (current) { return Object.assign({}, current, { [name]: value }); }); }
-    async function create() { setCreating(true); try { await props.onCreate(draft); setShowCreate(false); } finally { setCreating(false); } }
+    async function create() { setCreating(true); try { await props.onCreate(Object.assign({}, draft, { entity_key: draft.entity_key || undefined })); setShowCreate(false); } finally { setCreating(false); } }
     function actionsFor(status) {
       const items = [];
       if (["queued", "planning", "running"].includes(status)) items.push("pause");
@@ -2289,6 +2305,7 @@
       showCreate && h("section", { className: "surface agent-run-create" }, h("div", { className: "section-title" }, h("h3", null, "创建受控 Run"), h("span", null, "配置将锁定为运行快照")), h("div", { className: "agent-run-create-grid" },
         h("label", null, "来源任务", h("input", { value: draft.source_job_id, onChange: function (event) { field("source_job_id", event.target.value); } })),
         h("label", null, "风险实体", h("input", { value: draft.entity_id, onChange: function (event) { field("entity_id", event.target.value); } })),
+        h("label", null, "实体键（同名时必填）", h("input", { value: draft.entity_key, onChange: function (event) { field("entity_key", event.target.value); } })),
         h("label", null, "模型 Profile", h("select", { value: draft.model_profile_id, onChange: function (event) { field("model_profile_id", event.target.value); } }, h("option", { value: "" }, "请选择"), (props.profiles || []).map(function (profile) { return h("option", { key: profile.profile_id, value: profile.profile_id }, (profile.display_name || profile.profile_id) + " · " + profile.provider); }))),
         h("label", null, "规划 Prompt", h("select", { value: draft.prompt_id, onChange: function (event) { field("prompt_id", event.target.value); } }, (props.prompts || []).map(function (prompt) { return h("option", { key: prompt.prompt_id, value: prompt.prompt_id }, prompt.display_name || prompt.prompt_id); }))),
         h("label", null, "最大步骤", h("input", { type: "number", min: 1, max: 20, value: draft.max_steps, onChange: function (event) { field("max_steps", Number(event.target.value)); } })),
@@ -2297,7 +2314,10 @@
         h("fieldset", { className: "agent-run-tools" }, h("legend", null, "允许工具"), toolNames.map(function (tool) { return h("label", { key: tool }, h("input", { type: "checkbox", checked: draft.allowed_tools.includes(tool), onChange: function (event) { field("allowed_tools", event.target.checked ? draft.allowed_tools.concat([tool]) : draft.allowed_tools.filter(function (item) { return item !== tool; })); } }), tool); }))),
         h("div", { className: "agent-run-create-note" }, h("b", null, "运行边界"), h("span", null, "模型计划 → 确定性工具 → 质量门禁 → 人工 Gate；不展示思考过程，不自动批准。")),
         h("button", { className: "primary-button", disabled: creating || !draft.source_job_id || !draft.entity_id || !draft.model_profile_id, onClick: create }, creating ? "创建中…" : "创建并执行")),
-      h(EntityAnalysisPanel, { jobId: new URLSearchParams(window.location.search).get("source_job_id") || (selected && selected.source_job_id), entityId: new URLSearchParams(window.location.search).get("entity_id") || (selected && selected.entity_id), runId: new URLSearchParams(window.location.search).get("source_job_id") ? null : (selected && selected.run_id) }),
+      h(EntityAnalysisPanel, { jobId: query.get("source_job_id") || (selected && selected.source_job_id),
+        entityId: query.get("entity_id") || (selected && selected.entity_id),
+        entityKey: query.get("source_job_id") ? query.get("entity_key") : (selected && (selected.locked_snapshot || {}).evidence_summary || {}).entity_key,
+        runId: query.get("source_job_id") ? null : (selected && selected.run_id) }),
       props.data.failure && h("p", { className: "agent-runs-notice error" }, props.data.failure),
       h("div", { className: "agent-runs-metrics" },
         h("article", null, h("b", null, runs.length), h("span", null, "Run 总数")),
@@ -2333,14 +2353,19 @@
     ];
     const defaultNodes = [{ node_id: "evidence", role_id: "evidence_specialist", depends_on: [] }, { node_id: "rules", role_id: "rule_specialist", depends_on: [] }, { node_id: "feature", role_id: "feature_specialist", depends_on: ["evidence", "rules"] }];
     const [definition, setDefinition] = useState({ name: "节点风险特征协作", description: "固定角色并行收集证据后生成待审批候选", nodes: defaultNodes, max_concurrency: 2, max_tool_calls: 20, timeout_seconds: 300, max_attempts: 2 });
-    const [runDraft, setRunDraft] = useState({ workflow_id: "", source_job_id: "", entity_id: "", model_profile_id: "", prompt_id: "agent_plan_v1" });
+    const [runDraft, setRunDraft] = useState({ workflow_id: "", source_job_id: "", entity_id: "", entity_key: "", model_profile_id: "", prompt_id: "agent_plan_v1" });
     function createWorkflow() { return props.onCreateWorkflow({ schema_version: "1.0", name: definition.name, description: definition.description, nodes: definition.nodes, budget: { max_nodes: definition.nodes.length, max_concurrency: definition.max_concurrency, max_tool_calls: definition.max_tool_calls, timeout_seconds: definition.timeout_seconds }, retry_policy: { max_attempts: definition.max_attempts } }); }
-    function createRun() { return props.onCreateRun(runDraft.workflow_id, runDraft); }
+    function createRun() { return props.onCreateRun(runDraft.workflow_id, Object.assign({}, runDraft, { entity_key: runDraft.entity_key || undefined })); }
     function nodeId(roleId) { return { evidence_specialist: "evidence", rule_specialist: "rules", feature_specialist: "feature" }[roleId]; }
     function toggleRole(roleId) { const id = nodeId(roleId), exists = definition.nodes.some(function (node) { return node.node_id === id; }); let nodes = exists ? definition.nodes.filter(function (node) { return node.node_id !== id; }).map(function (node) { return Object.assign({}, node, { depends_on: node.depends_on.filter(function (dependency) { return dependency !== id; }) }); }) : definition.nodes.concat([{ node_id: id, role_id: roleId, depends_on: [] }]); setDefinition(Object.assign({}, definition, { nodes: nodes })); }
     function toggleDependency(targetId, dependencyId) { const nodes = definition.nodes.map(function (node) { if (node.node_id !== targetId) return node; const exists = node.depends_on.includes(dependencyId); return Object.assign({}, node, { depends_on: exists ? node.depends_on.filter(function (item) { return item !== dependencyId; }) : node.depends_on.concat([dependencyId]) }); }); setDefinition(Object.assign({}, definition, { nodes: nodes })); }
     function actionLabel(action) { return { pause: "暂停", resume: "继续", cancel: "取消", retry: "重试", replay: "只读回放" }[action]; }
     function actions(status) { const value = []; if (["queued", "running"].includes(status)) value.push("pause"); if (status === "paused") value.push("resume"); if (["queued", "running", "paused", "failed", "awaiting_human"].includes(status)) value.push("cancel"); if (["failed", "cancelled"].includes(status)) value.push("retry"); value.push("replay"); return value; }
+    function statusLabel(run) {
+      if (run.status === "completed") return "已完成";
+      if (run.status === "awaiting_human") return run.pending_candidate_count > 0 ? "等待人工" : "审批状态未知";
+      return run.status;
+    }
     return h("section", { className: "agent-workflows-page" },
       h("div", { className: "agent-runs-hero" }, h("div", null, h("span", { className: "eyebrow" }, "CONTROLLED ROLE DAG"), h("h2", null, "工作流编排"), h("p", null, "固定角色、显式依赖、并行调度与人工 Gate。不能动态创建 Agent、修改运行中 DAG 或绕过审批。")), h("button", { className: "secondary-button", onClick: props.onRefresh }, "刷新")),
       h("div", { className: "workflow-legend" }, h("span", null, "模型推断"), h("span", null, "确定性工具"), h("span", null, "人工 Gate"), h("span", null, "待审批资产")),
@@ -2352,17 +2377,19 @@
           h("button", { className: "primary-button", disabled: !definition.nodes.length, onClick: createWorkflow }, "保存工作流")),
         h("section", { className: "surface workflow-run-create" }, h("div", { className: "section-title" }, h("h3", null, "启动工作流"), h("span", null, workflows.length + " 个定义")),
           h("label", null, "工作流", h("select", { value: runDraft.workflow_id, onChange: function (event) { setRunDraft(Object.assign({}, runDraft, { workflow_id: event.target.value })); } }, h("option", { value: "" }, "请选择"), workflows.map(function (workflow) { return h("option", { key: workflow.workflow_id, value: workflow.workflow_id }, workflow.name); }))),
-          [["source_job_id", "来源任务"], ["entity_id", "风险实体"]].map(function (field) { return h("label", { key: field[0] }, field[1], h("input", { value: runDraft[field[0]], onChange: function (event) { setRunDraft(Object.assign({}, runDraft, { [field[0]]: event.target.value })); } })); }),
+          [["source_job_id", "来源任务"], ["entity_id", "风险实体"], ["entity_key", "实体键（同名时必填）"]].map(function (field) { return h("label", { key: field[0] }, field[1], h("input", { value: runDraft[field[0]], onChange: function (event) { setRunDraft(Object.assign({}, runDraft, { [field[0]]: event.target.value })); } })); }),
           h("label", null, "模型 Profile", h("select", { value: runDraft.model_profile_id, onChange: function (event) { setRunDraft(Object.assign({}, runDraft, { model_profile_id: event.target.value })); } }, h("option", { value: "" }, "请选择"), (props.profiles || []).map(function (profile) { return h("option", { key: profile.profile_id, value: profile.profile_id }, profile.display_name || profile.profile_id); }))),
           h("button", { className: "primary-button", disabled: !runDraft.workflow_id || !runDraft.source_job_id || !runDraft.entity_id || !runDraft.model_profile_id, onClick: createRun }, "创建并调度"))),
       h("div", { className: "agent-runs-layout workflow-runs-layout" },
-        h("section", { className: "surface agent-run-list" }, h("div", { className: "section-title" }, h("h3", null, "运行记录"), h("span", null, runs.length + " 个")), runs.map(function (run) { return h("button", { key: run.workflow_run_id, className: "agent-run-row " + (selected && selected.workflow_run_id === run.workflow_run_id ? "active" : ""), onClick: function () { props.onSelect(run.workflow_run_id); } }, h("div", null, h("b", null, run.entity_id), h("small", null, shortHash(run.workflow_run_id) + " · " + timeText(run.created_at))), h("span", { className: "status-chip " + run.status }, run.status), h("em", null, run.used_tool_calls + "/" + run.max_tool_calls)); })),
+        h("section", { className: "surface agent-run-list" }, h("div", { className: "section-title" }, h("h3", null, "运行记录"), h("span", null, runs.length + " 个")), runs.map(function (run) { return h("button", { key: run.workflow_run_id, className: "agent-run-row " + (selected && selected.workflow_run_id === run.workflow_run_id ? "active" : ""), onClick: function () { props.onSelect(run.workflow_run_id); } }, h("div", null, h("b", null, run.entity_id), h("small", null, shortHash(run.workflow_run_id) + " · " + timeText(run.created_at))), h("span", { className: "status-chip " + run.status }, statusLabel(run)), h("em", null, run.used_tool_calls + "/" + run.max_tool_calls)); })),
         h("section", { className: "surface agent-run-detail workflow-run-detail" }, selected ? h(React.Fragment, null,
-          h("div", { className: "section-title" }, h("h3", null, "DAG 运行图"), h("span", { className: "status-chip " + selected.status }, selected.status)),
-          h("div", { className: "workflow-run-actions" }, actions(selected.status).map(function (action) { return h("button", { key: action, className: action === "cancel" ? "danger-button" : "secondary-button", onClick: function () { props.onAction(selected.workflow_run_id, action); } }, actionLabel(action)); }), selected.status === "awaiting_human" && h("button", { className: "primary-button", onClick: props.onReview }, "去人工审批")),
+          h("div", { className: "section-title" }, h("h3", null, "DAG 运行图"), h("span", { className: "status-chip " + selected.status }, statusLabel(selected))),
+          h("div", { className: "workflow-run-actions" }, actions(selected.status).map(function (action) { return h("button", { key: action, className: action === "cancel" ? "danger-button" : "secondary-button", onClick: function () { props.onAction(selected.workflow_run_id, action); } }, actionLabel(action)); }), selected.status === "awaiting_human" && selected.pending_candidate_count > 0 && h("button", { className: "primary-button", onClick: props.onReview }, "去人工审批")),
           h("div", { className: "workflow-dag" }, (selected.nodes || []).map(function (node) { const role = roles.find(function (item) { return item.role_id === node.role_id; }) || {}; return h("article", { key: node.node_id, className: "workflow-node " + node.status }, h("span", { className: "dependency-line" }, node.dependencies.length ? node.dependencies.join(" + ") + " →" : "起点"), h("b", null, role.name || node.role_id), h("small", null, node.node_id + " · attempt " + node.attempt), h("em", null, node.status), node.status === "failed" && h("button", { className: "text-button", onClick: function () { props.onRetryNode(selected.workflow_run_id, node.node_id); } }, "重试节点")); })),
           selected.error_code && h("div", { className: "agent-run-failure" }, h("b", null, selected.error_code), h("span", null, selected.error_summary)),
-          h("h4", null, "Artifact 与 Gate"), h("div", { className: "agent-artifact-list workflow-artifacts" }, (selected.artifacts || []).length ? selected.artifacts.map(function (artifact) { return h("article", { key: artifact.artifact_id }, h("div", null, h("b", null, artifact.artifact_type), h("small", null, artifact.role_id + " · " + artifact.node_id)), h("span", null, artifact.payload && artifact.payload.candidate_id ? "Candidate " + shortHash(artifact.payload.candidate_id) : "受控节点结果")); }) : h("div", { className: "empty-state compact" }, "暂无受控产物；Candidate 仍需经过人工 Gate")),
+          h("h4", null, "Artifact 与 Gate"),
+          selected.pending_candidate_count === 0 && h("p", null, "无待审批候选"),
+          h("div", { className: "agent-artifact-list workflow-artifacts" }, (selected.artifacts || []).length ? selected.artifacts.map(function (artifact) { return h("article", { key: artifact.artifact_id }, h("div", null, h("b", null, artifact.artifact_type), h("small", null, artifact.role_id + " · " + artifact.node_id)), h("span", null, artifact.payload && artifact.payload.candidate_id ? "Candidate " + shortHash(artifact.payload.candidate_id) : "受控节点结果")); }) : h("div", { className: "empty-state compact" }, "暂无受控产物")),
           h("h4", null, "节点日志与事件"), h("div", { className: "agent-event-list" }, (selected.events || []).slice().reverse().map(function (event) { return h("div", { key: event.event_id }, h("span", null, "#" + event.sequence), h("b", null, event.type), h("small", null, event.node_id || "Run")); }))) : h("div", { className: "empty-state" }, "选择工作流 Run 查看 DAG、节点日志和预算"))),
       h("p", { className: "workflow-security-note" }, "安全边界：工作流只编排注册角色；所有 Candidate 经过确定性 Evaluator 和人工 Gate 后才可能成为批准规则。"));
   }
@@ -2430,6 +2457,7 @@
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false), [mobileMenuOpen, setMobileMenuOpen] = useState(false);
     const [narrowSidebar, setNarrowSidebar] = useState(function () { return window.matchMedia("(max-width: 900px)").matches; });
     const events = useRef(null);
+    const legacyInitialized = useRef(false);
     const approvalRequestSequence = useRef(0);
     const selected = useMemo(function () { return snapshot && snapshot.features && snapshot.features.find(function (feature) { return feature.candidate_id === selectedId; }) || null; }, [snapshot, selectedId]);
     const selectedReview = useMemo(function () { return (approvalQueue.items || []).find(function (group) { return group.review_key === selectedReviewKey; }) || null; }, [approvalQueue, selectedReviewKey]);
@@ -2658,8 +2686,19 @@
     }
     async function refresh(id) { const next = await api.job(id || jobId); setSnapshot(next); if (["completed", "completed_with_errors"].includes(next.status) && events.current) events.current.close(); loadHarness().catch(function () {}); }
     useEffect(function () {
-      const query = window.location.pathname === "/ai-traces" ? traceFilterQuery(traceFiltersFromSearch(window.location.search)) : "?limit=50";
-      Promise.all([api.config(), api.status(), Promise.all([api.governedRules("?page_size=100"), api.ruleReviewQueue()]), api.metrics(), api.harnessStatus(), api.prompts(), api.traces(query), api.modelProfiles()]).then(function (values) { setModel(values[0].default_model); setOllama(values[1]); setRules(values[2][0].items || []); setRuleReviewQueue(values[2][1]); setSystemMetrics(values[3]); setHarness(values[4]); setPrompts(values[5].items || []); setPromptId(values[5].current_prompt_id || values[4].current_prompt_id || "feature_extract_v3_compact_strict_json_en"); setTraces(values[6].items || []); setModelProfiles(values[7]); setModelProfileId(values[7].default_profile_id || ""); if (window.location.pathname === "/ai-observability") loadObservability().catch(function (reason) { setError(reason.message); }); if (window.location.pathname === "/agent-runs") loadAgentRuns(); if (window.location.pathname === "/agent-workflows") loadAgentWorkflows().catch(function () {}); if (window.location.pathname === "/drain-quality") loadDrainQuality().catch(function (reason) { setError(reason.message); }); if (window.location.pathname.startsWith("/node-risks")) loadNodeRisks().catch(function (reason) { setError(reason.message); }); if (window.location.pathname === "/multi-source") loadMultiSource().catch(function () {}); if (window.location.pathname === "/semantic-library") loadRiskSemantics().catch(function (reason) { setError(reason.message); }); if (window.location.pathname === "/streaming") loadStreaming().catch(function (reason) { setError(reason.message); }); if (window.location.pathname === "/benchmark-center") loadBenchmark().catch(function () {}); if (window.location.pathname === "/runtime") loadRuntime().catch(function () {}); if (window.location.pathname === "/release-readiness") loadReleaseReadiness().catch(function () {}); }).catch(function (reason) { setError(reason.message); });
+      if (window.location.pathname === "/ai-observability") loadObservability().catch(function (reason) { setError(reason.message); });
+      if (window.location.pathname === "/agent-runs") loadAgentRuns();
+      if (window.location.pathname === "/agent-workflows") loadAgentWorkflows().catch(function () {});
+      if (window.location.pathname === "/drain-quality") loadDrainQuality().catch(function (reason) { setError(reason.message); });
+      if (window.location.pathname.startsWith("/node-risks")) loadNodeRisks().catch(function (reason) { setError(reason.message); });
+      if (window.location.pathname === "/multi-source") loadMultiSource().catch(function () {});
+      if (window.location.pathname === "/semantic-library") loadRiskSemantics().catch(function (reason) { setError(reason.message); });
+      if (window.location.pathname === "/streaming-tasks") loadStreaming().catch(function (reason) { setError(reason.message); });
+      if (window.location.pathname === "/benchmark-center") loadBenchmark().catch(function () {});
+      if (window.location.pathname === "/runtime") loadRuntime().catch(function () {});
+      if (window.location.pathname === "/release-readiness") loadReleaseReadiness().catch(function () {});
+      const legacyJobId = window.location.pathname === "/" && new URLSearchParams(window.location.search).get("job_id");
+      if (legacyJobId) { setJobId(legacyJobId); api.job(legacyJobId).then(setSnapshot).catch(function (reason) { setError(reason.message); }); }
       function onPop() {
         const currentReview = reviewNavigation.current;
         if (currentReview.view === "review" && currentReview.dirty && !window.confirm("当前审批草稿尚未保存，确定离开吗？")) {
@@ -2668,10 +2707,27 @@
         }
         setReviewDirty(false);
         if (window.location.pathname === "/review") setSelectedReviewKey(new URLSearchParams(window.location.search).get("review_key") || currentReview.firstKey);
-        const filters = traceFiltersFromSearch(window.location.search); setView(pathToView(window.location.pathname)); setTraceFilters(filters); if (window.location.pathname === "/ai-traces") loadHarness(traceFilterQuery(filters)).catch(function () {}); if (window.location.pathname === "/ai-observability") loadObservability().catch(function () {}); if (window.location.pathname === "/agent-runs") loadAgentRuns(); if (window.location.pathname === "/agent-workflows") loadAgentWorkflows().catch(function () {}); if (window.location.pathname === "/drain-quality") loadDrainQuality().catch(function () {}); if (window.location.pathname === "/rules") loadRules().catch(function () {}); if (window.location.pathname.startsWith("/node-risks")) loadNodeRisks().catch(function () {}); if (window.location.pathname === "/multi-source") loadMultiSource().catch(function () {}); if (window.location.pathname === "/semantic-library") loadRiskSemantics().catch(function () {}); if (window.location.pathname === "/streaming") loadStreaming().catch(function () {}); if (window.location.pathname === "/benchmark-center") loadBenchmark().catch(function () {}); if (window.location.pathname === "/runtime") loadRuntime().catch(function () {}); if (window.location.pathname === "/release-readiness") loadReleaseReadiness().catch(function () {}); if (window.location.pathname === "/knowledge-packages") { /* page owns its refresh */ } }
+        const filters = traceFiltersFromSearch(window.location.search); setView(pathToView(window.location.pathname)); setTraceFilters(filters); if (window.location.pathname === "/ai-traces") loadHarness(traceFilterQuery(filters)).catch(function () {}); if (window.location.pathname === "/ai-observability") loadObservability().catch(function () {}); if (window.location.pathname === "/agent-runs") loadAgentRuns(); if (window.location.pathname === "/agent-workflows") loadAgentWorkflows().catch(function () {}); if (window.location.pathname === "/drain-quality") loadDrainQuality().catch(function () {}); if (window.location.pathname === "/rules") loadRules().catch(function () {}); if (window.location.pathname.startsWith("/node-risks")) loadNodeRisks().catch(function () {}); if (window.location.pathname === "/multi-source") loadMultiSource().catch(function () {}); if (window.location.pathname === "/semantic-library") loadRiskSemantics().catch(function () {}); if (window.location.pathname === "/streaming-tasks") loadStreaming().catch(function () {}); if (window.location.pathname === "/benchmark-center") loadBenchmark().catch(function () {}); if (window.location.pathname === "/runtime") loadRuntime().catch(function () {}); if (window.location.pathname === "/release-readiness") loadReleaseReadiness().catch(function () {}); if (window.location.pathname === "/knowledge-packages") { /* page owns its refresh */ } }
       window.addEventListener("popstate", onPop);
       return function () { window.removeEventListener("popstate", onPop); if (events.current) events.current.close(); };
     }, []);
+    useEffect(function () {
+      if (view === "streamOverview" || legacyInitialized.current) return;
+      legacyInitialized.current = true;
+      const query = window.location.pathname === "/ai-traces" ? traceFilterQuery(traceFiltersFromSearch(window.location.search)) : "?limit=50";
+      Promise.allSettled([api.config(), api.status(), api.governedRules("?page_size=100"), api.ruleReviewQueue(), api.metrics(), api.harnessStatus(), api.prompts(), api.traces(query), api.modelProfiles()]).then(function (values) {
+        function value(index) { return values[index].status === "fulfilled" ? values[index].value : null; }
+        if (value(0) && value(0).default_model) setModel(value(0).default_model);
+        if (value(1)) setOllama(value(1));
+        if (value(2)) setRules(value(2).items || []);
+        if (value(3)) setRuleReviewQueue(value(3));
+        if (value(4)) setSystemMetrics(value(4));
+        if (value(5)) setHarness(value(5));
+        if (value(6)) { setPrompts(value(6).items || []); setPromptId(value(6).current_prompt_id || (value(5) && value(5).current_prompt_id) || "feature_extract_v3_compact_strict_json_en"); }
+        if (value(7)) setTraces(value(7).items || []);
+        if (value(8)) { setModelProfiles(value(8)); setModelProfileId(value(8).default_profile_id || ""); }
+      });
+    }, [view]);
     useEffect(function () {
       if (view !== "observability") return;
       loadObservability().catch(function (reason) { setError(reason.message); });
@@ -2736,7 +2792,7 @@
         changes: Object.assign({}, changes, { review_scope: "approval_identity" }),
       });
     }
-    function retry(entityId) { api.retry(jobId, entityId).then(function () { return refresh(); }).catch(function (reason) { setError(reason.message); }); }
+    function retry(entityId, entityKey) { api.retry(jobId, entityId, entityKey).then(function () { return refresh(); }).catch(function (reason) { setError(reason.message); }); }
     function openTrace(traceId) { api.trace(traceId).then(function (item) { setDrawer({ type: "trace", item: item }); applyTraceFilters({ job_id: "", trace_id: traceId, status: "", prompt_id: "" }); }).catch(function (reason) { setError(reason.message); }); }
     function openPrompt(id) { api.prompt(id).then(function (item) { setDrawer({ type: "prompt", item: item }); setView("prompts"); history.pushState({}, "", "/prompts?prompt_id=" + encodeURIComponent(id)); }).catch(function (reason) { setError(reason.message); }); }
     function savePrompt(id, content, note) { api.savePrompt(id, content, note).then(function (item) { setDrawer({ type: "prompt", item: item }); return loadHarness(); }).catch(function (reason) { setError(reason.message); }); }
@@ -2775,12 +2831,13 @@
     const traceRule = drawer.item && rules.find(function (rule) { return rule.lineage && rule.lineage.trace_id === drawer.item.trace_id; });
     const drawerContent = !drawer.item ? null : (drawer.type === "prompt" ? h(PromptDrawer, { item: drawer.item, onSave: savePrompt, onOpenTrace: openTrace }) : h(TraceDrawer, { item: drawer.item, rule: traceRule, onOpenRule: openRule }));
     return h("div", { className: "app-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (mobileMenuOpen ? " mobile-menu-open" : "") },
-      h("header", { className: "topbar" }, h("div", { className: "topbar-left" }, h("button", { className: "sidebar-toggle", type: "button", "aria-label": narrowSidebar ? (mobileMenuOpen ? "关闭菜单" : "打开菜单") : (sidebarCollapsed ? "展开菜单" : "折叠菜单"), "aria-controls": "primary-navigation", "aria-expanded": narrowSidebar ? mobileMenuOpen : !sidebarCollapsed, onClick: toggleSidebar }, h("i"), h("i"), h("i")), h("div", { className: "brand" }, h("img", { className: "brand-logo", src: "/assets/logrisk-app-icon-orange-v2.png", alt: "LOGRISK" }), h("div", null, h("b", null, "LOGRISK"), h("span", null, "Feature review console")))), h("div", { className: "topbar-actions" }, h("a", { className: "help-button", href: apiUrl("/help"), target: "_blank", rel: "noreferrer" }, "? 帮助"), h("div", { className: "system-status" }, h("span", { className: ollama.online ? "online" : "offline" }, "● Ollama " + (ollama.online ? "在线" : "离线")), h("span", null, topbarModel), h("button", { className: "prompt-pill", onClick: function () { changeView("prompts"); } }, "Prompt " + (harness.current_prompt_id || promptId)), h("span", { className: harness.trace_enabled ? "trace-on" : "trace-off" }, "● Trace " + (harness.trace_enabled ? "ON" : "OFF"))))),
+      h("header", { className: "topbar" }, h("div", { className: "topbar-left" }, h("button", { className: "sidebar-toggle", type: "button", "aria-label": narrowSidebar ? (mobileMenuOpen ? "关闭菜单" : "打开菜单") : (sidebarCollapsed ? "展开菜单" : "折叠菜单"), "aria-controls": "primary-navigation", "aria-expanded": narrowSidebar ? mobileMenuOpen : !sidebarCollapsed, onClick: toggleSidebar }, h("i"), h("i"), h("i")), h("div", { className: "brand" }, h("img", { className: "brand-logo", src: "/assets/logrisk-app-icon-orange-v2.png", alt: "LOGRISK" }), h("div", null, h("b", null, "LOGRISK"), h("span", null, "Feature review console")))), h("div", { className: "topbar-actions" }, h("a", { className: "help-button", href: apiUrl("/help"), target: "_blank", rel: "noreferrer" }, "? 帮助"), view !== "streamOverview" && h("div", { className: "system-status" }, h("span", { className: ollama.online ? "online" : "offline" }, "● Ollama " + (ollama.online ? "在线" : "离线")), h("span", null, topbarModel), h("button", { className: "prompt-pill", onClick: function () { changeView("prompts"); } }, "Prompt " + (harness.current_prompt_id || promptId)), h("span", { className: harness.trace_enabled ? "trace-on" : "trace-off" }, "● Trace " + (harness.trace_enabled ? "ON" : "OFF"))))),
       h(Sidebar, { active: view, onChange: changeView }),
       h("button", { className: "sidebar-overlay", type: "button", "aria-label": "关闭菜单", onClick: function () { setMobileMenuOpen(false); } }),
       h("main", null,
-        !["drainQuality", "benchmarkCenter", "streaming", "runtime", "releaseReadiness", "settings", "rules", "nodeRisks", "multiSource", "semanticLibrary", "agentRuns", "agentWorkflows"].includes(view) && view !== "knowledgePackages" && h("div", { className: "page-head" }, h("div", null, h("h1", null, "日志特征工作台"), h("p", null, "上传日志、复用规则、识别未知特征并人工审批")), h("label", { className: "new-analysis" }, "＋ 新建分析", h("input", { type: "file", onChange: function (event) { loadFile(event.target.files && event.target.files[0]); } }))),
-        error && h("div", { className: "error-banner" }, error, h("button", { onClick: function () { setError(""); } }, "×")),
+        !["streamOverview", "drainQuality", "benchmarkCenter", "streaming", "runtime", "releaseReadiness", "settings", "rules", "nodeRisks", "multiSource", "semanticLibrary", "agentRuns", "agentWorkflows"].includes(view) && view !== "knowledgePackages" && h("div", { className: "page-head" }, h("div", null, h("h1", null, "日志特征工作台"), h("p", null, "上传日志、复用规则、识别未知特征并人工审批")), view === "overview" && h("label", { className: "new-analysis" }, "＋ 新建分析", h("input", { type: "file", onChange: function (event) { loadFile(event.target.files && event.target.files[0]); } }))),
+        view !== "streamOverview" && error && h("div", { className: "error-banner" }, error, h("button", { onClick: function () { setError(""); } }, "×")),
+        view === "streamOverview" && h(window.LOGRISKStreamingObservability, { request: jsonRequest, onTasks: function () { changeView("streaming"); }, onNavigate: changeView }),
         view === "overview" && h(React.Fragment, null,
           h("section", { className: "upload-panel" }, h("div", null, h("b", null, fileName || "选择 result.json、JSONL、TXT、LOG、GZ 或无后缀日志"), h("span", null, result ? (result.complete === false ? "预览 " + (result.risk_entities || []).length + " / " + Number(result.summary && result.summary.total_risk_entities || 0) + " 个风险实体；" + (result.next_cursor ? "可继续分页" : "当前页已结束") + "，完整结果由服务器引用处理" : (result.risk_entities || []).length + " 个风险实体，完整结果已加载") : "10MB 以内直接分析；超过 10MB 自动分片上传，Linux messages / syslog 无后缀文件也支持上传")), busy && h("div", { className: "upload-progress" }, uploadProgress && h("span", null, "上传进度：" + Math.round((uploadProgress.progress || 0) * 100) + "%（" + uploadProgress.received_chunks + " / " + uploadProgress.total_chunks + " chunks）"), preprocessProgress && h("span", null, "预处理阶段：" + (preprocessProgress.stage || "queued") + "，记录 " + (preprocessProgress.records_parsed || 0) + (preprocessProgress.drain3_partitions_total ? "，Drain3 分片 " + (preprocessProgress.drain3_partitions_completed || 0) + " / " + preprocessProgress.drain3_partitions_total : ""))), h("div", { className: "analysis-config" }, h("label", null, "分析流程", h("select", { value: "feature_extract", disabled: true }, h("option", { value: "feature_extract" }, "日志特征识别"))), h("label", null, "模型 Profile", h("select", { value: modelProfileId, onChange: function (event) { const profile = activeProfiles.find(function (item) { return item.profile_id === event.target.value; }) || {}; setModelProfileId(event.target.value); if (profile.model) setModel(profile.model); if (profile.default_prompt_id && activePrompts.some(function (prompt) { return prompt.prompt_id === profile.default_prompt_id; })) setPromptId(profile.default_prompt_id); } }, activeProfiles.map(function (profile) { return h("option", { value: profile.profile_id, key: profile.profile_id }, (profile.display_name || profile.profile_id) + " · " + profile.provider); }))), h("label", null, "Provider / 连接", h("input", { value: (selectedModelProfile.provider || "—") + " / " + (selectedModelProfile.connection_id || "—"), disabled: true })), h("label", null, "模型", h("input", { value: model, onChange: function (event) { setModel(event.target.value); } })), h("label", null, "Prompt", h("select", { value: promptId, onChange: function (event) { setPromptId(event.target.value); } }, activePrompts.map(function (prompt) { return h("option", { value: prompt.prompt_id, key: prompt.prompt_id }, prompt.prompt_id); }))), h("label", null, "重试次数", h("select", { value: retryCount, onChange: function (event) { setRetryCount(Number(event.target.value)); } }, [0, 1, 2, 3].map(function (count) { return h("option", { value: count, key: count }, count + " 次"); }))), h("label", null, "阈值", h("input", { type: "number", value: threshold, onChange: function (event) { setThreshold(event.target.value); } })), h("button", { className: "primary-button", disabled: !result || busy, onClick: start }, busy ? "处理中…" : "开始识别"))), h(MetricsGrid, { snapshot: snapshot, result: result, daily: systemMetrics }), h(LiveProcessing, { snapshot: snapshot, result: result })),
         view === "queue" && h(React.Fragment, null, h(MetricsGrid, { snapshot: snapshot, result: result, daily: systemMetrics }), h(LiveProcessing, { snapshot: snapshot, result: result }), workspace),

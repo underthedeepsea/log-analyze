@@ -61,8 +61,8 @@ class FakeChildAgentService:
             self.intervals.setdefault(node_id, []).append((started, finished))
         if self.fail_once == node_id and len(self.intervals[node_id]) == 1:
             return {"run_id": run_id, "status": "failed", "used_tool_calls": self.cost, "artifacts": [], "error_code": "temporary"}
-        artifacts = [{"artifact_id": "candidate-1", "artifact_type": "candidate"}] if node_id == "feature" else []
-        return {"run_id": run_id, "status": "awaiting_human", "used_tool_calls": self.cost, "artifacts": artifacts, "error_code": None}
+        result = self.repository.transition(run_id, "awaiting_human", allowed_from={"queued"})
+        return {**result, "used_tool_calls": self.cost}
 
     def pause(self, run_id, *, idempotency_key):
         self.controls.append(("pause", run_id)); return {"run_id": run_id, "status": "paused"}
@@ -87,7 +87,8 @@ def test_scheduler_runs_independent_nodes_in_parallel_then_dependency(tmp_path):
 
     result = service.execute_run(run["workflow_run_id"])
 
-    assert result["status"] == "awaiting_human"
+    assert result["status"] == "completed"
+    assert result["pending_candidate_count"] == 0
     evidence, rules = child.intervals["evidence"][0], child.intervals["rules"][0]
     feature = child.intervals["feature"][0]
     assert max(evidence[0], rules[0]) < min(evidence[1], rules[1])
@@ -106,7 +107,7 @@ def test_scheduler_retries_same_locked_node_without_recompiling(tmp_path):
     result = service.execute_run(run["workflow_run_id"])
 
     rules = next(node for node in result["nodes"] if node["node_id"] == "rules")
-    assert result["status"] == "awaiting_human"
+    assert result["status"] == "completed"
     assert rules["attempt"] == 2
     assert len(child.intervals["rules"]) == 2
     assert len([event for event in result["events"] if event["type"] == "workflow_node_retry_queued"]) == 1
@@ -178,7 +179,7 @@ def test_recovery_replays_interrupted_node_with_same_locked_workflow(tmp_path):
     result = service.execute_run(run["workflow_run_id"])
 
     assert recovered == [run["workflow_run_id"]]
-    assert result["status"] == "awaiting_human"
+    assert result["status"] == "completed"
     assert next(node for node in result["nodes"] if node["node_id"] == "evidence")["attempt"] == 2
 
 

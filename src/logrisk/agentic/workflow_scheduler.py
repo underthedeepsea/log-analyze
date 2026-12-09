@@ -41,7 +41,9 @@ class WorkflowScheduler:
                     failed = [node for node in run["nodes"] if node["status"] == "failed"]
                     if failed:
                         raise AgenticError("Agent 工作流节点失败", code=str(failed[0].get("error_code") or "workflow_node_failed"))
-                    return self.repository.transition_run(run_id, "awaiting_human", allowed_from={"running"})
+                    if any(node["status"] == "running" for node in run["nodes"]):
+                        return run
+                    return self.repository.finish_run(run_id)
                 ready = self.repository.ready_nodes(run_id)[: int(run["max_concurrency"])]
                 if not ready:
                     raise AgenticError("Agent 工作流依赖无法推进", code="workflow_dependency_blocked")
